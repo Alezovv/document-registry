@@ -19,8 +19,13 @@ import time
 import zipfile
 
 from app import __version__ as UPDATER_VERSION
-from app.archive_safety import validate_archive_member_paths
-from app.db_migrations import capture_invariants, downgrade_database
+from app.archive_safety import (
+    MAX_ARCHIVE_FILES,
+    MAX_ARCHIVE_SINGLE_FILE_BYTES,
+    MAX_ARCHIVE_TOTAL_BYTES,
+    validate_archive_member_paths,
+)
+from app.db_migrations import CURRENT_SCHEMA_VERSION, capture_invariants, downgrade_database
 from app.text_encoding import loads_json_with_fallback
 from app.updater_status import UpdaterDisplay, UpdaterStatusReporter
 
@@ -30,15 +35,26 @@ INTERNAL_DIR = "_internal"
 VERSION_FILE = "version.json"
 UPDATER_DIR = "updater"
 UPDATER_FILE = "DocumentRegistryUpdater.exe"
+REPAIR_CMD_FILE = "Восстановить_программу.cmd"
+ROLLBACK_MANIFEST_FILE = "rollback_manifest.json"
 DATABASE_RELATIVE = Path("data") / "requests.db"
 DEFAULT_DOCUMENTS_RELATIVE = Path("data") / "documents"
 _VERSION_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?\s*$")
+_AV_BLOCK_MESSAGE = (
+    "Антивирус Windows заблокировал запуск или замену файла программы. "
+    "Данные сохранены, прежняя версия будет восстановлена. "
+    "Проверьте «Журнал защиты Windows» или добавьте папку программы в исключения."
+)
 
 logger = logging.getLogger("DocumentRegistryUpdater")
 
 
 class InstallError(RuntimeError):
     pass
+
+
+def _is_av_block_error(error: BaseException) -> bool:
+    return getattr(error, "winerror", None) in (225, 5)
 
 
 def _to_extended_path(path: Path | str) -> str:
@@ -78,11 +94,6 @@ def sha256_file(path: Path) -> str:
                 break
             digest.update(chunk)
     return digest.hexdigest()
-
-
-MAX_ARCHIVE_FILES = 15_000
-MAX_ARCHIVE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
-MAX_ARCHIVE_SINGLE_FILE_BYTES = 500 * 1024 * 1024  # 500 MB
 
 
 def safe_extract(archive_path: Path, destination: Path) -> None:
@@ -147,7 +158,12 @@ def read_staged_manifest(staging: Path, expected_version: str) -> dict:
     if str(raw.get("version") or "").strip() != expected_version:
         raise InstallError("Версия внутри пакета не совпадает с выбранным обновлением.")
     try:
-        database_schema = int(raw.get("database_schema", 0) or 0)
+        raw_schema = raw.get("database_schema")
+        database_schema = (
+            CURRENT_SCHEMA_VERSION
+            if raw_schema is None or str(raw_schema).strip() == ""
+            else int(raw_schema)
+        )
     except (TypeError, ValueError) as error:
         raise InstallError("Некорректная версия схемы БД в пакете обновления.") from error
     if database_schema < 0:
@@ -262,19 +278,145 @@ def _make_writable(path: str | Path) -> None:
         pass
 
 
+def _normalize_process_path(path: Path | str) -> str:
+    """Normalize an executable path for exact, case-safe comparison."""
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    if text.startswith("\\\\?\\"):
+        text = text[4:]
+    try:
+        resolved = str(Path(text).resolve(strict=False))
+    except OSError:
+        resolved = text
+    return os.path.normcase(os.path.abspath(resolved))
+
+
+def _is_target_process_match(
+    pid: int,
+    process_image_path: str | None,
+    target_exe: Path | str,
+    *,
+    current_pid: int | None = None,
+) -> bool:
+    """Return True only when pid != current_pid and its image path matches target_exe."""
+    if int(pid) <= 0:
+        return False
+    own_pid = os.getpid() if current_pid is None else int(current_pid)
+    if int(pid) == own_pid:
+        return False
+    if not process_image_path or not str(process_image_path).strip():
+        return False
+    return _normalize_process_path(process_image_path) == _normalize_process_path(target_exe)
+
+
+def _terminate_matching_win32_processes(
+    target: Path,
+    *,
+    kernel32=None,
+    current_pid: int | None = None,
+) -> int:
+    """Enumerate processes via Win32 Toolhelp32 and terminate only instances from target."""
+    if kernel32 is None and os.name != "nt":
+        return 0
+
+    if kernel32 is None:
+        kernel32 = ctypes.windll.kernel32
+        if isinstance(kernel32, ctypes.WinDLL):
+            kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+            kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+            kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            kernel32.Process32FirstW.restype = ctypes.c_int
+            kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            kernel32.Process32NextW.restype = ctypes.c_int
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_wchar_p,
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+            kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            kernel32.TerminateProcess.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+
+    th32cs_snapprocess = 0x00000002
+    process_terminate = 0x0001
+    process_query_limited_information = 0x1000
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_int32),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    target_exe = (target / MAIN_EXE).resolve(strict=False)
+    own_pid = os.getpid() if current_pid is None else int(current_pid)
+    terminated_count = 0
+
+    try:
+        snapshot = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    except Exception:
+        return 0
+    if not snapshot or snapshot == invalid_handle or snapshot == -1:
+        return 0
+
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        has_entry = bool(kernel32.Process32FirstW(snapshot, ctypes.byref(entry)))
+        while has_entry:
+            pid = int(entry.th32ProcessID)
+            exe_name = str(entry.szExeFile or "")
+            if pid > 0 and pid != own_pid and (not exe_name or exe_name.casefold() == MAIN_EXE.casefold()):
+                proc_handle = kernel32.OpenProcess(
+                    process_query_limited_information | process_terminate,
+                    False,
+                    pid,
+                )
+                if proc_handle and proc_handle != invalid_handle and proc_handle != -1:
+                    try:
+                        buf = ctypes.create_unicode_buffer(4096)
+                        size = ctypes.c_uint32(len(buf))
+                        if kernel32.QueryFullProcessImageNameW(proc_handle, 0, buf, ctypes.byref(size)):
+                            if _is_target_process_match(
+                                pid,
+                                buf.value,
+                                target_exe,
+                                current_pid=own_pid,
+                            ):
+                                if kernel32.TerminateProcess(proc_handle, 1):
+                                    terminated_count += 1
+                    finally:
+                        kernel32.CloseHandle(proc_handle)
+            has_entry = bool(kernel32.Process32NextW(snapshot, ctypes.byref(entry)))
+    except Exception:
+        pass
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+    return terminated_count
+
+
 def _terminate_lingering_instances(target: Path) -> None:
-    """Terminate any lingering DocumentRegistry.exe instances that might lock DLLs or databases."""
+    """Terminate lingering DocumentRegistry.exe instances running from target only."""
     if os.name != "nt":
         return
     try:
-        subprocess.run(
-            ["taskkill", "/F", "/IM", MAIN_EXE],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=5,
-        )
-        time.sleep(0.5)
+        if _terminate_matching_win32_processes(target) > 0:
+            time.sleep(0.5)
     except Exception:
         pass
 
@@ -335,6 +477,8 @@ def _move_if_exists(source: Path, destination: Path, retries: int = 6, delay: fl
             shutil.move(src_ext, dst_ext)
             return
         except (PermissionError, OSError, shutil.Error) as err:
+            if getattr(err, "winerror", None) == 225:
+                raise InstallError(_AV_BLOCK_MESSAGE) from err
             last_error = err
             logger.warning(
                 "Попытка %s/%s перемещения %s -> %s не удалась (%s). Повтор...",
@@ -353,61 +497,236 @@ def _move_if_exists(source: Path, destination: Path, retries: int = 6, delay: fl
             time.sleep(delay)
 
     if last_error is not None:
+        if _is_av_block_error(last_error):
+            raise InstallError(_AV_BLOCK_MESSAGE) from last_error
         raise last_error
+
+
+def _read_rollback_manifest(rollback: Path) -> tuple[str, dict[str, object]]:
+    manifest_path = rollback / ROLLBACK_MANIFEST_FILE
+    if not os.path.isfile(_to_extended_path(manifest_path)):
+        return "", {}
+    raw_manifest = loads_json_with_fallback(manifest_path)
+    if not isinstance(raw_manifest, dict):
+        return "", {}
+    state = str(raw_manifest.get("state") or "").strip().lower()
+    raw_existed = raw_manifest.get("existed")
+    existed = dict(raw_existed) if isinstance(raw_existed, dict) else {}
+    return state, existed
 
 
 def _rollback_program(target: Path, rollback: Path) -> None:
     logger.warning("Выполняется откат файлов программы")
     saved_prog = rollback / "program"
     saved_prog_ext = _to_extended_path(saved_prog)
-    if not os.path.exists(saved_prog_ext):
+    manifest_path = rollback / ROLLBACK_MANIFEST_FILE
+    has_manifest = os.path.isfile(_to_extended_path(manifest_path))
+
+    existed: dict[str, object] = {}
+    if has_manifest:
+        try:
+            _state, existed = _read_rollback_manifest(rollback)
+        except Exception as err:
+            logger.error("Не удалось прочитать %s при откате: %s", ROLLBACK_MANIFEST_FILE, err)
+            raise InstallError(f"Не удалось прочитать {ROLLBACK_MANIFEST_FILE} при откате: {err}") from err
+
+    if not os.path.exists(saved_prog_ext) and not any(v is False for v in existed.values()):
+        if any(v is True for v in existed.values()):
+            raise InstallError("Отсутствует каталог резервных копий программы в .update_rollback.")
         return
 
     _terminate_lingering_instances(target)
 
-    for name in (MAIN_EXE, INTERNAL_DIR, VERSION_FILE):
-        saved = saved_prog / name
-        if os.path.exists(_to_extended_path(saved)):
-            current = target / name
-            _remove_path(current)
-            _move_if_exists(saved, current)
+    artifacts = (
+        (INTERNAL_DIR, target / INTERNAL_DIR, saved_prog / INTERNAL_DIR, True),
+        (VERSION_FILE, target / VERSION_FILE, saved_prog / VERSION_FILE, False),
+        (REPAIR_CMD_FILE, target / REPAIR_CMD_FILE, saved_prog / REPAIR_CMD_FILE, False),
+        ("updater", target / UPDATER_DIR / UPDATER_FILE, saved_prog / UPDATER_DIR / UPDATER_FILE, False),
+        (MAIN_EXE, target / MAIN_EXE, saved_prog / MAIN_EXE, False),
+    )
+    failed_items: list[str] = []
+    for key, target_item, saved_item, is_dir in artifacts:
+        saved_ext = _to_extended_path(saved_item)
+        target_ext = _to_extended_path(target_item)
+        saved_exists = os.path.isdir(saved_ext) if is_dir else os.path.isfile(saved_ext)
+        if saved_exists:
+            try:
+                _remove_path(target_item)
+                _move_if_exists(saved_item, target_item)
+                now_ok = os.path.isdir(target_ext) if is_dir else os.path.isfile(target_ext)
+                if not now_ok or os.path.exists(saved_ext):
+                    failed_items.append(key)
+            except Exception as err:
+                logger.error("Не удалось откатить %s: %s", target_item, err)
+                failed_items.append(key)
+        elif existed.get(key) is True:
+            logger.error("Отсутствует резервная копия %s для отката в %s", key, saved_item)
+            failed_items.append(key)
+        elif existed.get(key) is False and os.path.exists(target_ext):
+            try:
+                _remove_path(target_item)
+                if os.path.exists(target_ext):
+                    failed_items.append(key)
+            except Exception as err:
+                logger.error("Не удалось удалить новый компонент %s при откате: %s", target_item, err)
+                failed_items.append(key)
 
-    saved_updater = saved_prog / UPDATER_DIR / UPDATER_FILE
-    if os.path.exists(_to_extended_path(saved_updater)):
-        current_updater = target / UPDATER_DIR / UPDATER_FILE
-        _remove_path(current_updater)
-        _move_if_exists(saved_updater, current_updater)
+    if failed_items:
+        raise InstallError(
+            "Не удалось выполнить откат компонентов программы: " + ", ".join(failed_items)
+        )
 
 
 def _recover_interrupted_rollback(target: Path) -> bool:
-    """If a previous install was interrupted mid-swap (e.g. power cut), restore program files."""
+    """If a previous install was interrupted mid-swap (e.g. power cut), restore program and DB files."""
     rollback = target / ".update_rollback"
     saved_prog = rollback / "program"
     saved_prog_ext = _to_extended_path(saved_prog)
-    if not os.path.exists(saved_prog_ext):
+    manifest_path = rollback / ROLLBACK_MANIFEST_FILE
+    has_manifest = os.path.isfile(_to_extended_path(manifest_path))
+    has_saved_prog = os.path.exists(saved_prog_ext)
+    main_missing = not os.path.isfile(_to_extended_path(target / MAIN_EXE))
+    internal_missing = not os.path.isdir(_to_extended_path(target / INTERNAL_DIR))
+
+    manifest_state = ""
+    existed: dict[str, object] = {}
+    if has_manifest:
+        try:
+            manifest_state, existed = _read_rollback_manifest(rollback)
+        except Exception as err:
+            logger.warning("Не удалось прочитать %s: %s", ROLLBACK_MANIFEST_FILE, err)
+
+    if manifest_state == "committed":
+        logger.info("Обнаружен завершённый откат-манифест (%s), завершаем очистку %s", manifest_state, rollback)
+        _remove_path(rollback)
         return False
 
-    saved_exe = saved_prog / MAIN_EXE
-    target_exe = target / MAIN_EXE
     recovered = False
-    if os.path.isfile(_to_extended_path(saved_exe)) and not os.path.isfile(_to_extended_path(target_exe)):
-        logger.warning("Обнаружена прерванная установка: восстанавливаем %s из %s", MAIN_EXE, saved_exe)
+    all_restored = True
+    full_program_rollback = has_saved_prog and (has_manifest or main_missing or internal_missing)
+
+    if full_program_rollback:
+        logger.warning("Обнаружена прерванная установка: выполняем полный откат из %s", rollback)
+        _terminate_lingering_instances(target)
+
+        artifacts = (
+            (INTERNAL_DIR, target / INTERNAL_DIR, saved_prog / INTERNAL_DIR, True),
+            (VERSION_FILE, target / VERSION_FILE, saved_prog / VERSION_FILE, False),
+            (REPAIR_CMD_FILE, target / REPAIR_CMD_FILE, saved_prog / REPAIR_CMD_FILE, False),
+            ("updater", target / UPDATER_DIR / UPDATER_FILE, saved_prog / UPDATER_DIR / UPDATER_FILE, False),
+            (MAIN_EXE, target / MAIN_EXE, saved_prog / MAIN_EXE, False),
+        )
+        missing_backups = [
+            key
+            for key, _target_item, saved_item, is_dir in artifacts
+            if existed.get(key) is True
+            and not (
+                os.path.isdir(_to_extended_path(saved_item))
+                if is_dir
+                else os.path.isfile(_to_extended_path(saved_item))
+            )
+        ]
+        if missing_backups:
+            logger.error(
+                "Неполный набор резервных копий в %s (отсутствуют: %s); откат отложен.",
+                saved_prog,
+                ", ".join(missing_backups),
+            )
+            raise InstallError(
+                "Не удалось полностью восстановить предыдущую версию после прерванного обновления. "
+                "Резервная копия сохранена в .update_rollback."
+            )
+
+        for key, target_item, saved_item, is_dir in artifacts:
+            saved_ext = _to_extended_path(saved_item)
+            target_ext = _to_extended_path(target_item)
+            saved_exists = os.path.isdir(saved_ext) if is_dir else os.path.isfile(saved_ext)
+            if saved_exists:
+                try:
+                    _remove_path(target_item)
+                    _move_if_exists(saved_item, target_item)
+                    now_ok = os.path.isdir(target_ext) if is_dir else os.path.isfile(target_ext)
+                    if now_ok and not os.path.exists(saved_ext):
+                        recovered = True
+                    else:
+                        all_restored = False
+                except Exception as err:
+                    all_restored = False
+                    logger.error("Не удалось восстановить %s: %s", target_item, err)
+            elif existed.get(key) is False and os.path.exists(target_ext):
+                try:
+                    _remove_path(target_item)
+                    if os.path.exists(target_ext):
+                        all_restored = False
+                    else:
+                        recovered = True
+                except Exception as err:
+                    all_restored = False
+                    logger.error("Не удалось удалить частично установленный %s: %s", target_item, err)
+
+        for key, target_item, _saved_item, is_dir in artifacts:
+            if existed.get(key) is True:
+                target_ext = _to_extended_path(target_item)
+                target_present = os.path.isdir(target_ext) if is_dir else os.path.isfile(target_ext)
+                if not target_present:
+                    all_restored = False
+
+        if os.path.isdir(saved_prog_ext):
+            for _root, _dirs, files in os.walk(saved_prog_ext):
+                if files:
+                    all_restored = False
+                    break
+        elif os.path.exists(saved_prog_ext):
+            all_restored = False
+
+    saved_db = rollback / "database" / "requests.db"
+    has_saved_db = os.path.isfile(_to_extended_path(saved_db))
+    target_db = target / DATABASE_RELATIVE
+    should_restore_db = has_saved_db and (
+        full_program_rollback or not os.path.isfile(_to_extended_path(target_db))
+    )
+    if should_restore_db:
+        logger.warning("Обнаружена прерванная установка: восстанавливаем БД %s из %s", target_db, saved_db)
         try:
-            _move_if_exists(saved_exe, target_exe)
-            recovered = True
+            try:
+                _checkpoint_database(target_db)
+            except Exception as err:
+                logger.warning("Пропускаем checkpoint повреждённой или несовместимой БД перед откатом (%s)", err)
+            for suffix in ("-wal", "-shm"):
+                stale_sidecar = Path(str(target_db) + suffix)
+                if os.path.exists(_to_extended_path(stale_sidecar)):
+                    _remove_path(stale_sidecar)
+            _remove_path(target_db)
+            _move_if_exists(saved_db, target_db)
+            for suffix in ("-wal", "-shm"):
+                saved_sidecar = Path(str(saved_db) + suffix)
+                if os.path.isfile(_to_extended_path(saved_sidecar)):
+                    _move_if_exists(saved_sidecar, Path(str(target_db) + suffix))
+            if os.path.isfile(_to_extended_path(target_db)) and not os.path.exists(_to_extended_path(saved_db)):
+                recovered = True
+            else:
+                all_restored = False
         except Exception as e:
-            logger.error("Не удалось восстановить %s: %s", MAIN_EXE, e)
+            all_restored = False
+            logger.error("Не удалось восстановить БД из отката: %s", e)
 
-    saved_internal = saved_prog / INTERNAL_DIR
-    target_internal = target / INTERNAL_DIR
-    if os.path.isdir(_to_extended_path(saved_internal)) and not os.path.isdir(_to_extended_path(target_internal)):
-        try:
-            _move_if_exists(saved_internal, target_internal)
-            recovered = True
-        except Exception:
-            pass
+    if should_restore_db and os.path.exists(_to_extended_path(saved_db)):
+        all_restored = False
 
-    return recovered
+    needs_recovery = bool(full_program_rollback or should_restore_db)
+    if needs_recovery and not all_restored:
+        raise InstallError(
+            "Не удалось полностью восстановить предыдущую версию после прерванного обновления. "
+            "Резервная копия сохранена в .update_rollback."
+        )
+
+    if recovered and all_restored:
+        if has_manifest:
+            _remove_path(manifest_path)
+        _remove_path(rollback)
+        return True
+
+    return False
 
 
 def _checkpoint_database(database: Path) -> None:
@@ -520,8 +839,8 @@ def _decode_documents_dir(target: Path) -> Path:
         return default
     token = "@runtime/"
     if value.startswith(token):
-        parts = [part for part in value[len(token):].split("/") if part not in {"", "."}]
-        if ".." in parts:
+        parts = [part for part in value[len(token):].replace("\\", "/").split("/") if part not in {"", "."}]
+        if not parts or ".." in parts:
             return default
         return target.joinpath(*parts)
     path = Path(value).expanduser()
@@ -786,7 +1105,11 @@ def _run_executable(command: list[str], *, cwd: Path, target: Path, label: str) 
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except OSError as error:
+        if _is_av_block_error(error):
+            raise InstallError(_AV_BLOCK_MESSAGE) from error
+        raise InstallError(f"{label}: {error}") from error
+    except subprocess.TimeoutExpired as error:
         raise InstallError(f"{label}: {error}") from error
     if completed.returncode != 0:
         raise InstallError(f"{label}: код завершения {completed.returncode}.")
@@ -863,8 +1186,47 @@ def _prepare_migrated_database(
     return candidate
 
 
+def _write_rollback_manifest(
+    target: Path,
+    rollback: Path,
+    *,
+    state: str = "activating",
+    existed: dict[str, object] | None = None,
+) -> None:
+    os.makedirs(_to_extended_path(rollback), exist_ok=True)
+    if existed is None:
+        existed = {
+            MAIN_EXE: os.path.exists(_to_extended_path(target / MAIN_EXE)),
+            INTERNAL_DIR: os.path.exists(_to_extended_path(target / INTERNAL_DIR)),
+            VERSION_FILE: os.path.exists(_to_extended_path(target / VERSION_FILE)),
+            REPAIR_CMD_FILE: os.path.exists(_to_extended_path(target / REPAIR_CMD_FILE)),
+            "updater": os.path.exists(_to_extended_path(target / UPDATER_DIR / UPDATER_FILE)),
+        }
+    manifest_data = {
+        "state": str(state or "activating"),
+        "existed": dict(existed),
+    }
+    manifest_path = rollback / ROLLBACK_MANIFEST_FILE
+    temp_path = rollback / f".{ROLLBACK_MANIFEST_FILE}.tmp"
+    with open(_to_extended_path(temp_path), "w", encoding="utf-8") as handle:
+        json.dump(manifest_data, handle, ensure_ascii=False, indent=2)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(_to_extended_path(temp_path), _to_extended_path(manifest_path))
+
+
+def _commit_rollback_manifest(target: Path, rollback: Path) -> None:
+    existed: dict[str, object] = {}
+    try:
+        _state, existed = _read_rollback_manifest(rollback)
+    except Exception:
+        existed = {}
+    _write_rollback_manifest(target, rollback, state="committed", existed=existed)
+
+
 def _activate_program(payload: Path, target: Path, rollback: Path) -> None:
     _terminate_lingering_instances(target)
+    _write_rollback_manifest(target, rollback)
     try:
         for name in (INTERNAL_DIR, VERSION_FILE):
             _move_if_exists(target / name, rollback / "program" / name)
@@ -875,6 +1237,9 @@ def _activate_program(payload: Path, target: Path, rollback: Path) -> None:
         _move_if_exists(payload / INTERNAL_DIR, target / INTERNAL_DIR)
         _move_if_exists(payload / VERSION_FILE, target / VERSION_FILE)
         _move_if_exists(incoming_updater, current_updater)
+        if (payload / REPAIR_CMD_FILE).is_file():
+            _move_if_exists(target / REPAIR_CMD_FILE, rollback / "program" / REPAIR_CMD_FILE)
+            _move_if_exists(payload / REPAIR_CMD_FILE, target / REPAIR_CMD_FILE)
 
         _move_if_exists(target / MAIN_EXE, rollback / "program" / MAIN_EXE)
         _move_if_exists(payload / MAIN_EXE, target / MAIN_EXE)
@@ -983,11 +1348,13 @@ def _install_update_impl(
     parent_pid: int,
     expected_database_schema: int | None = None,
     status: UpdaterStatusReporter | None = None,
+    *,
+    rollback: bool = False,
 ) -> None:
     target = target.resolve(strict=False)
     package = package.resolve(strict=False)
     current_version = _target_version(target)
-    is_rollback = _is_rollback_transition(current_version, version)
+    is_rollback = bool(rollback) or _is_rollback_transition(current_version, version)
     if status is not None and is_rollback:
         status.rollback = True
     logger.info(
@@ -1007,11 +1374,11 @@ def _install_update_impl(
         status.stage("verify_package", "Проверяем пакет обновления...", 12)
 
     staging = target / ".update_staging"
-    rollback = target / ".update_rollback"
+    rollback_dir = target / ".update_rollback"
     _remove_path(staging)
-    _remove_path(rollback)
+    _remove_path(rollback_dir)
     os.makedirs(_to_extended_path(staging), exist_ok=True)
-    os.makedirs(_to_extended_path(rollback), exist_ok=True)
+    os.makedirs(_to_extended_path(rollback_dir), exist_ok=True)
 
     program_swapped = False
     database_swapped = False
@@ -1039,12 +1406,13 @@ def _install_update_impl(
 
         if status:
             status.stage("backup", "Создаём резервную копию БД и документов...", 45)
+        pre_backup_old_schema = _database_schema(target / DATABASE_RELATIVE)
         backup_dir, backup_db, old_schema = create_pre_update_backup(
             target,
             current_version=current_version,
             target_version=version,
             target_schema=target_schema,
-            is_rollback=is_rollback or (old_schema_check := _database_schema(target / DATABASE_RELATIVE)) > target_schema,
+            is_rollback=is_rollback or pre_backup_old_schema > target_schema,
         )
         logger.info(
             "Резервная копия данных создана: %s (schema %s)",
@@ -1068,15 +1436,16 @@ def _install_update_impl(
         # rollback copy until all final checks pass.
         if status:
             status.stage("activate", "Устанавливаем выбранную версию программы...", 72)
-        _activate_program(payload, target, rollback)
+        _activate_program(payload, target, rollback_dir)
         program_swapped = True
 
-        database_swapped = _activate_database(migrated_database, target, rollback)
+        database_swapped = _activate_database(migrated_database, target, rollback_dir)
         if status:
             status.stage("final_check", "Проверяем установленную программу и БД...", 88)
         _run_installed_checks(target, target_schema)
+        _commit_rollback_manifest(target, rollback_dir)
 
-        _remove_path(rollback)
+        _remove_path(rollback_dir)
         logger.info(
             "Версия %s успешно установлена. Backup сохранён: %s",
             version,
@@ -1085,26 +1454,46 @@ def _install_update_impl(
     except Exception:
         if status:
             status.stage("rollback", "Ошибка установки. Возвращаем предыдущую версию...", 96)
-        try:
-            _rollback_database(target, rollback, database_swapped)
-        except Exception:
-            logger.exception("Ошибка отката БД")
-        try:
-            _rollback_program(target, rollback)
-        except Exception:
-            logger.exception("Ошибка отката файлов программы")
-        saved_database = rollback / "database" / "requests.db"
-        if saved_database.is_file():
-            # Do not delete the rollback directory if a database recovery failed.
-            # Keep the last verified database copy available for manual recovery.
-            logger.critical(
-                "Предыдущая база сохранена для ручного восстановления: %s",
-                saved_database,
-            )
-        else:
-            _remove_path(rollback)
-        _restart_application(target)
-        raise
+        database_rollback_ok = not database_swapped
+        if database_swapped:
+            try:
+                _rollback_database(target, rollback_dir, database_swapped)
+                database_rollback_ok = not os.path.exists(
+                    _to_extended_path(rollback_dir / "database" / "requests.db")
+                )
+            except Exception:
+                database_rollback_ok = False
+                logger.exception("Ошибка отката БД")
+
+        program_rollback_ok = not program_swapped
+        if program_swapped:
+            try:
+                _rollback_program(target, rollback_dir)
+                program_rollback_ok = True
+            except Exception:
+                program_rollback_ok = False
+                logger.exception("Ошибка отката файлов программы")
+
+        saved_database = rollback_dir / "database" / "requests.db"
+        saved_db_left = os.path.isfile(_to_extended_path(saved_database))
+        if database_rollback_ok and program_rollback_ok and not saved_db_left:
+            _remove_path(rollback_dir)
+            _restart_application(target)
+            raise
+
+        logger.critical(
+            "Откат после сбоя обновления выполнен не полностью "
+            "(database_rollback_ok=%s, program_rollback_ok=%s, saved_db_left=%s). "
+            "Резервная копия сохранена в %s.",
+            database_rollback_ok,
+            program_rollback_ok,
+            saved_db_left,
+            rollback_dir,
+        )
+        raise InstallError(
+            "Не удалось автоматически восстановить предыдущую версию программы после сбоя обновления. "
+            f"Запустите {REPAIR_CMD_FILE} в папке с программой для восстановления."
+        )
     finally:
         _remove_path(staging)
 
@@ -1133,11 +1522,13 @@ def install_update(
     version: str,
     parent_pid: int,
     expected_database_schema: int | None = None,
+    *,
+    rollback: bool = False,
 ) -> None:
     resolved_target = target.resolve(strict=False)
     log_handler = _configure_logging(resolved_target)
     current_version = _target_version(resolved_target)
-    is_rollback = _is_rollback_transition(current_version, version)
+    is_rollback = bool(rollback) or _is_rollback_transition(current_version, version)
     status = UpdaterStatusReporter(resolved_target, version, rollback=is_rollback)
     try:
         _install_update_impl(
@@ -1148,6 +1539,7 @@ def install_update(
             parent_pid,
             expected_database_schema,
             status,
+            rollback=is_rollback,
         )
         status.success(
             "Откат версии выполнен. Запускаем программу..."
@@ -1207,13 +1599,327 @@ def show_info(message: str) -> None:
         pass
 
 
+def _resolve_repair_target(target_arg: str | None) -> Path:
+    if target_arg:
+        return Path(target_arg).expanduser().resolve(strict=False)
+    exe_dir = Path(sys.executable).resolve(strict=False).parent
+    if exe_dir.name.lower() == UPDATER_DIR:
+        return exe_dir.parent
+    return exe_dir
+
+
+def _make_repair_app_paths(target: Path):
+    from app.app_paths import AppPaths
+
+    return AppPaths(
+        executable_dir=target,
+        resources=target,
+        runtime=target,
+        data=target / "data",
+        documents=target / "data" / "documents",
+        backups=target / "backups",
+        logs=target / "logs",
+        paddle_cache=target / "data" / "paddle_cache",
+        assets=target / "assets",
+        models=target / "models",
+    )
+
+
+def _verify_existing_main_exe(target: Path) -> bool:
+    main_exe = target / MAIN_EXE
+    if not os.path.isfile(_to_extended_path(main_exe)):
+        return False
+    try:
+        _run_executable(
+            [str(main_exe), "--self-check"],
+            cwd=target,
+            target=target,
+            label="Проверка целостности DocumentRegistry",
+        )
+        return True
+    except InstallError:
+        return False
+
+
+def _ask_repair_action(target: Path, has_data: bool) -> int:
+    data_note = (
+        "База данных и документы в папке data сохранены и не пострадали."
+        if has_data
+        else "Ваши пользовательские папки (data, backups, models) затронуты не будут."
+    )
+    message = (
+        f"Основной файл программы ({MAIN_EXE}) отсутствует или не прошёл проверку.\n\n"
+        f"{data_note}\n\n"
+        "• «Да» — скачать и переустановить актуальную версию программы с проверкой SHA-256;\n"
+        "• «Нет» — открыть «Журнал защиты Windows», чтобы восстановить файл из карантина;\n"
+        "• «Отмена» — выйти без изменений."
+    )
+    if os.name == "nt":
+        try:
+            return int(
+                ctypes.windll.user32.MessageBoxW(
+                    None,
+                    message,
+                    "DocumentRegistry — восстановление программы",
+                    0x03 | 0x30,
+                )
+            )
+        except Exception:
+            pass
+    return 6
+
+
+def _open_windows_defender_history() -> None:
+    if os.name == "nt":
+        os.startfile("windowsdefender://threat")  # type: ignore[attr-defined]
+
+
+_REPAIR_LOCK_TTL_SECONDS = 600.0
+
+
+def _is_repair_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        synchronize = 0x00100000
+        wait_timeout = 0x00000102
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(synchronize, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _is_repair_lock_stale(lock_path: Path) -> bool:
+    ext = _to_extended_path(lock_path)
+    try:
+        stat_res = os.stat(ext)
+        mtime = float(stat_res.st_mtime)
+    except OSError:
+        return True
+
+    pid = 0
+    started_at = mtime
+    try:
+        raw = Path(ext).read_text(encoding="utf-8", errors="ignore").strip()
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            pid = int(data.get("pid") or 0)
+            started_at = float(data.get("started_at") or mtime)
+        elif raw.isdigit():
+            pid = int(raw)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+
+    if (time.time() - started_at) >= _REPAIR_LOCK_TTL_SECONDS:
+        return True
+    if pid > 0 and not _is_repair_pid_alive(pid):
+        return True
+    return False
+
+
+def _acquire_repair_lock(target: Path) -> Path | None:
+    lock_path = target / "data" / "updates" / ".repair.lock"
+    lock_ext = _to_extended_path(lock_path)
+    os.makedirs(os.path.dirname(lock_ext), exist_ok=True)
+    payload = json.dumps({"pid": os.getpid(), "started_at": time.time()}).encode("utf-8")
+
+    for attempt in range(2):
+        try:
+            fd = os.open(lock_ext, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if attempt == 0 and _is_repair_lock_stale(lock_path):
+                try:
+                    os.unlink(lock_ext)
+                except OSError:
+                    return None
+                continue
+            return None
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        return lock_path
+    return None
+
+
+def _release_repair_lock(lock_path: Path | None) -> None:
+    if lock_path is None:
+        return
+    try:
+        os.unlink(_to_extended_path(lock_path))
+    except OSError:
+        pass
+
+
+def _confirm_repair_downgrade(current_version: str, target_version: str) -> bool:
+    message = (
+        f"На сервере обновлений сейчас доступна версия {target_version}, а у вас установлена "
+        f"более новая {current_version}. Продолжить восстановление с откатом на {target_version}?"
+    )
+    if os.name == "nt":
+        try:
+            # MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
+            res = int(
+                ctypes.windll.user32.MessageBoxW(
+                    None,
+                    message,
+                    "DocumentRegistry — подтверждение отката",
+                    0x04 | 0x30 | 0x10000 | 0x40000,
+                )
+            )
+            return res == 6
+        except Exception:
+            pass
+    return True
+
+
+def run_repair(target: Path, source_dir: Path | None = None) -> int:
+    resolved_target = target.resolve(strict=False)
+    has_data = (
+        os.path.isfile(_to_extended_path(resolved_target / DATABASE_RELATIVE))
+        or os.path.isdir(_to_extended_path(resolved_target / "data" / "documents"))
+    )
+    if _verify_existing_main_exe(resolved_target):
+        show_info("Программа DocumentRegistry исправна и готова к работе. Запускаем...")
+        _restart_application(resolved_target)
+        return 0
+
+    choice = _ask_repair_action(resolved_target, has_data)
+    if choice == 7:
+        try:
+            _open_windows_defender_history()
+        except Exception as error:
+            show_error(f"Не удалось открыть «Журнал защиты Windows»: {error}")
+            return 1
+        return 0
+    if choice != 6:
+        return 0
+
+    lock_path = _acquire_repair_lock(resolved_target)
+    if lock_path is None:
+        show_info("Восстановление уже выполняется. Дождитесь завершения запущенной операции.")
+        return 0
+
+    current_version = _target_version(resolved_target)
+    version_label = current_version if current_version and current_version != "unknown" else "восстановление"
+    display: UpdaterDisplay | None = None
+    try:
+        display = UpdaterDisplay(version_label, allow_cancel=True)
+        display.start()
+        display.update("Поиск актуальной версии программы...", 10)
+
+        from app.update_service import UpdateDownloadCancelled, UpdateService
+
+        service = UpdateService(_make_repair_app_paths(resolved_target))
+        info = service.fetch_latest_release(source_dir)
+        if display.is_cancelled():
+            logger.info("Восстановление отменено пользователем при поиске версии")
+            return 0
+
+        is_rollback = bool(
+            current_version
+            and current_version != "unknown"
+            and _is_rollback_transition(current_version, info.version)
+        )
+        if is_rollback and not _confirm_repair_downgrade(current_version, info.version):
+            return 0
+
+        display.version = info.version
+        initial_total_mb = max(0.0, float(info.size_bytes or 0) / (1024 * 1024))
+        display.update(
+            f"Скачивание v{info.version}: 0.0 / {initial_total_mb:.1f} МБ (0%) — закройте окно для отмены",
+            20,
+        )
+
+        last_pct = [-1]
+
+        def _on_progress(downloaded: int, total: int) -> None:
+            total_bytes = max(1, int(total or info.size_bytes or 1))
+            done_bytes = max(0, int(downloaded))
+            pct = max(0, min(100, int(round(done_bytes * 100.0 / total_bytes))))
+            bar_pct = 20 + int(pct * 0.65)
+            if pct != last_pct[0]:
+                last_pct[0] = pct
+                done_mb = done_bytes / (1024 * 1024)
+                total_mb = total_bytes / (1024 * 1024)
+                display.update(
+                    f"Скачивание v{info.version}: {done_mb:.1f} / {total_mb:.1f} МБ ({pct}%) — закройте окно для отмены",
+                    bar_pct,
+                )
+
+        try:
+            package = service.prepare_update(
+                info,
+                progress=_on_progress,
+                should_cancel=display.is_cancelled,
+            )
+        except UpdateDownloadCancelled:
+            logger.info("Скачивание восстановления отменено пользователем")
+            return 0
+        if display.is_cancelled():
+            logger.info("Восстановление отменено пользователем после загрузки пакета")
+            return 0
+
+        display.update("Подготовка модуля установки...", 90)
+        bootstrap_updater = service._prepare_bootstrap_updater(package, info, rollback=is_rollback)
+        if display.is_cancelled():
+            logger.info("Восстановление отменено пользователем перед запуском установки")
+            shutil.rmtree(bootstrap_updater.parent, ignore_errors=True)
+            return 0
+        command = [
+            str(bootstrap_updater),
+            "--install",
+            str(Path(package).resolve(strict=False)),
+            "--target",
+            str(resolved_target),
+            "--expected-sha256",
+            info.sha256,
+            "--version",
+            info.version,
+            "--database-schema",
+            str(info.database_schema),
+            "--pid",
+            str(os.getpid()),
+        ]
+        if is_rollback:
+            command.append("--rollback")
+        display.update("Запуск модуля установки...", 98)
+        try:
+            subprocess.Popen(command, cwd=bootstrap_updater.parent)
+        except OSError as error:
+            if _is_av_block_error(error):
+                raise InstallError(_AV_BLOCK_MESSAGE) from error
+            raise
+        return 0
+    finally:
+        if display is not None:
+            try:
+                display.close()
+            except Exception:
+                pass
+        _release_repair_lock(lock_path)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--self-check", action="store_true")
     parser.add_argument("--ui-test", action="store_true")
+    parser.add_argument("--repair", action="store_true")
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--install")
     parser.add_argument("--target")
+    parser.add_argument("--source-dir")
     parser.add_argument("--expected-sha256")
     parser.add_argument("--version")
     parser.add_argument("--database-schema", type=int)
@@ -1245,16 +1951,28 @@ def main(argv: list[str] | None = None) -> int:
         display.close(delay_seconds=0.4)
         return 0
 
+    if args.repair:
+        try:
+            source_dir = Path(args.source_dir).expanduser() if args.source_dir else None
+            return run_repair(_resolve_repair_target(args.target), source_dir=source_dir)
+        except Exception as error:
+            show_error(f"Не удалось восстановить программу: {error}")
+            return 1
+
     required = (args.install, args.target, args.expected_sha256, args.version)
     if not all(required):
         # Self-healing: if someone launched updater directly or by double-clicking it
         target_dir = Path(sys.executable).resolve().parent
         if target_dir.name.lower() == "updater":
             target_dir = target_dir.parent
-        if _recover_interrupted_rollback(target_dir):
-            show_info("Восстановлена предыдущая работоспособная версия программы. Запускаем...")
-            _restart_application(target_dir)
-            return 0
+        try:
+            if _recover_interrupted_rollback(target_dir):
+                show_info("Восстановлена предыдущая работоспособная версия программы. Запускаем...")
+                _restart_application(target_dir)
+                return 0
+        except InstallError as error:
+            show_error(str(error))
+            return 1
         show_error("Не заданы обязательные параметры установки обновления.")
         return 2
 
@@ -1282,6 +2000,7 @@ def main(argv: list[str] | None = None) -> int:
             str(args.version),
             int(args.pid or 0),
             args.database_schema,
+            rollback=bool(args.rollback),
         )
         return 0
     except Exception as error:

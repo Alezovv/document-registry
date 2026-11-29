@@ -197,9 +197,12 @@ class RequestController(QObject):
                     updated = dialog_request
                     try:
                         self.request_service.update_request(updated)
-                        self.request_service.learn_parser_corrections(
-                            presented_request, updated, context=diagnostics
-                        )
+                        try:
+                            self.request_service.learn_parser_corrections(
+                                presented_request, updated, context=diagnostics
+                            )
+                        except Exception:
+                            logger.exception("Не удалось сохранить обучение коррекций parser")
                         self.changed.emit()
                     except Exception as error:
                         logger.exception("Не удалось сохранить запрос перед переключением")
@@ -232,9 +235,12 @@ class RequestController(QObject):
             try:
                 updated = dialog_request
                 self.request_service.update_request(updated)
-                self.request_service.learn_parser_corrections(
-                    presented_request, updated, context=diagnostics
-                )
+                try:
+                    self.request_service.learn_parser_corrections(
+                        presented_request, updated, context=diagnostics
+                    )
+                except Exception:
+                    logger.exception("Не удалось сохранить обучение коррекций parser")
             except Exception as error:
                 logger.exception("Ошибка обновления запроса")
                 QMessageBox.critical(self.parent_widget, "Ошибка сохранения", f"Не удалось обновить запрос:\n\n{error}")

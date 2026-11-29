@@ -9,6 +9,29 @@ from app.document_parser_parts.constants import ORGANISATION_TERMS, POSITION_TER
 class FieldExtractionMixin:
     """Heuristic extraction of registry fields from OCR text."""
 
+    @staticmethod
+    def _strip_trailing_stamp_noise(value: str) -> str:
+        text = str(value or "").strip()
+        if not text or not re.search(r"[А-ЯЁа-яё]{3,}", text):
+            return text
+        # Cut OCR stamp garbage after Cyrillic org name: special-symbol + Latin runs (e.g. "$Bx}$ ...")
+        cleaned = re.sub(
+            r"(?<=[А-ЯЁа-яё0-9»\"])\s+[A-Za-z0-9]*[$€£@{}~|\\^<>]+[A-Za-z0-9$€£@{}~|\\^<>.,:/\-_ \t]*$",
+            "",
+            text,
+        ).strip(" .,:;-")
+        # Or a tail of 3+ Latin/digit tokens from an incoming registry stamp (e.g. "OS 3 20 Boyr ortere OK 8TS")
+        m_tail = re.search(
+            r"^(.*?[А-ЯЁа-яё0-9»\"])\s+((?:[A-Za-z][A-Za-z0-9]*|\d+)(?:\s+(?:[A-Za-z][A-Za-z0-9]*|\d+)){2,})$",
+            cleaned,
+        )
+        if m_tail:
+            tail_tokens = m_tail.group(2).split()
+            latin_tokens = sum(1 for tok in tail_tokens if re.search(r"[A-Za-z]", tok))
+            if latin_tokens >= 3:
+                cleaned = m_tail.group(1).strip(" .,:;-")
+        return cleaned
+
     @classmethod
     def _extract_department(cls, header: str, full_text: str = "") -> str:
         try:
@@ -41,10 +64,11 @@ class FieldExtractionMixin:
         for src in sources:
             lines = [line.strip(" .,:;-") for line in (src or "").splitlines() if line.strip()]
             for index, line_clean in enumerate(lines):
+                line_clean = cls._strip_trailing_stamp_noise(line_clean)
                 if not dept_regex.search(line_clean):
                     continue
-                # Skip receiving hospital and addressee headers
-                if re.search(r"(?i)(?:кбсмп|бсмп|больниц\w*[^.\n]{0,60}?15|кб\s*№?\s*15)", line_clean):
+                # Skip receiving hospital and addressee headers (including OCR typos like КБСМД/БСМД)
+                if re.search(r"(?i)(?:к?бсм[пд]|больниц\w*[^.\n]{0,60}?15|кб\s*№?\s*15)", line_clean):
                     continue
                 if re.search(r"(?i)\b(?:главн\w+\s+врач\w*|в\s+адрес\s+гуз|руководител\w+)\b", line_clean):
                     continue
@@ -58,7 +82,7 @@ class FieldExtractionMixin:
                     line_clean,
                 )
                 if corp_named:
-                    return corp_named.group(0).strip()
+                    return cls._strip_trailing_stamp_noise(corp_named.group(0).strip())
 
                 val = re.sub(
                     r"^(?:письмо\s*[-—–]\s*запрос|судебный\s+запрос|запрос)\s*",
@@ -66,6 +90,7 @@ class FieldExtractionMixin:
                     line_clean,
                     flags=re.IGNORECASE,
                 )
+                val = cls._strip_trailing_stamp_noise(val)
                 if len(val) < 4:
                     continue
 
@@ -74,13 +99,16 @@ class FieldExtractionMixin:
                 # continuation while stopping before registration/addressee data.
                 parts = [val]
                 for extra in lines[index + 1:index + 3]:
+                    extra = cls._strip_trailing_stamp_noise(extra)
+                    if not extra:
+                        break
                     if re.search(
                         r"(?i)^(?:вх\.?|исх\.?|№|от\s+\d|дата\b|кому\b|"
                         r"начальник\w*\b|директор\w*\b|главн\w+\s+врач\b)",
                         extra,
                     ):
                         break
-                    if re.search(r"(?i)(?:кбсмп|бсмп|больниц\w*[^.\n]{0,60}?15|кб\s*№?\s*15)", extra):
+                    if re.search(r"(?i)(?:к?бсм[пд]|больниц\w*[^.\n]{0,60}?15|кб\s*№?\s*15)", extra):
                         break
                     if cls._looks_like_person_value(extra):
                         break
@@ -92,11 +120,17 @@ class FieldExtractionMixin:
                         parts.append(extra)
                     else:
                         break
-                return re.sub(r"\s+", " ", " ".join(parts)).strip()[:200]
+                joined = re.sub(r"\s+", " ", " ".join(parts)).strip()
+                return cls._strip_trailing_stamp_noise(joined)[:200]
 
         lines = [line.strip(" .,:;-") for line in (header or "").splitlines() if line.strip()]
         for line_clean in lines:
+            line_clean = cls._strip_trailing_stamp_noise(line_clean)
+            if not line_clean:
+                continue
             if re.search(r"^\d+[.\s]+(?:[A-Za-zА-Яа-яЁё]\s+)?\d{4}\b", line_clean):
+                continue
+            if re.search(r"(?i)\bк?бсмд\b", line_clean):
                 continue
             if re.search(r"(?i)\b(?:главн\w+\s+врач\w*|в\s+адрес\s+гуз|руководител\w+)\b", line_clean):
                 continue
@@ -148,7 +182,7 @@ class FieldExtractionMixin:
                     if rep_prefix:
                         value = value[rep_prefix.end():].strip()
                     if re.match(r"(?i)^представител[яе]", value):
-                        value = "представитель" + (value[14:] if "по доверенности" in value.lower() else "")
+                        value = "представитель" + (value[13:] if "по доверенности" in value.lower() else "")
                     # Preserve the rank when it is printed on the same police
                     # signature line, but never include the signer's name itself.
                     if re.match(r"(?i)^УУП", value):
@@ -192,6 +226,8 @@ class FieldExtractionMixin:
             "проведено", "выполнено", "направлено", "установлено", "составлено",
             "исследовано", "предоставлено", "сообщено", "выдано", "принято",
             "поступило", "зарегистрировано",
+            "город-герой", "город", "волгоград", "область", "областной", "район",
+            "районный", "больница", "отделение", "управление", "комитет", "фонд",
         }
         candidates: list[tuple[float, str]] = []
 

@@ -1,11 +1,50 @@
 from dataclasses import asdict
+import inspect
+import logging
 from pathlib import Path
+import threading
 
 from app.background_task_coordinator import COORDINATOR
 from app.memory_governor import MemoryGovernor
 from app.resource_profile import resource_profile_from_environment
 
 from PySide6.QtCore import QThread, Signal
+
+logger = logging.getLogger(__name__)
+_WARMUP_LOCK = threading.Lock()
+
+
+def create_ocr_worker(
+    worker_cls,
+    pdf_path: str,
+    *,
+    cache_dir: str | Path | None = None,
+    sha256: str | None = None,
+    expected_stat: tuple[int, int] | None = None,
+):
+    """Instantiate OCRWorker (or a test double) passing expected_stat when supported."""
+    kwargs: dict[str, object] = {"cache_dir": cache_dir, "sha256": sha256}
+    if expected_stat is not None:
+        side_effect = getattr(worker_cls, "side_effect", None)
+        inspect_target = side_effect if callable(side_effect) else worker_cls
+        try:
+            sig = inspect.signature(inspect_target)
+            if "expected_stat" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            ):
+                kwargs["expected_stat"] = expected_stat
+        except (TypeError, ValueError):
+            kwargs["expected_stat"] = expected_stat
+    return worker_cls(pdf_path, **kwargs)
+
+
+def _pdf_stat_signature(path: str | Path) -> tuple[int, int] | None:
+    try:
+        st = Path(path).stat()
+        return int(st.st_size), int(st.st_mtime_ns)
+    except OSError:
+        return None
 
 
 def _lower_worker_priority() -> None:
@@ -48,34 +87,63 @@ def _release_all_inference_engines() -> bool:
     return ocr_released or ner_released
 
 
+def _can_run_heavy_warmup() -> bool:
+    profile = resource_profile_from_environment()
+    if profile.economy_memory_policy:
+        return False
+    return MemoryGovernor(profile).sample().allow_heavy_task
+
+
 def warmup_ocr_engine_async() -> None:
     """Pre-warm the shared ONNX OCR session and NER in the background when dialog opens."""
-    import threading
+    profile = resource_profile_from_environment()
+    if profile.economy_memory_policy or COORDINATOR.is_busy():
+        return
 
     def _task() -> None:
+        if not _WARMUP_LOCK.acquire(blocking=False):
+            return
         try:
-            governor = MemoryGovernor(resource_profile_from_environment())
-            decision = governor.sample()
-            if not decision.allow_heavy_task:
-                return
-            from app.ocr import OCR
-            if OCR._shared_ocr is None:
-                OCR()._get_engine()
-            try:
-                from app.ner_runtime import get_default_ner_engine
-                get_default_ner_engine()
-            except Exception:
-                pass
+            with COORDINATOR.task("warmup") as started:
+                if not started:
+                    return
+                if not _can_run_heavy_warmup():
+                    return
+                from app.ocr import OCR
+
+                if OCR._shared_ocr is None:
+                    OCR()._get_engine()
+                if not _can_run_heavy_warmup():
+                    return
+                try:
+                    from app.ner_runtime import get_default_ner_engine
+
+                    ner = get_default_ner_engine()
+                    target = getattr(ner, "primary", ner)
+                    ensure_loaded = getattr(target, "_ensure_loaded", None)
+                    if callable(ensure_loaded):
+                        ensure_loaded()
+                except Exception:
+                    pass
         except Exception:
             pass
+        finally:
+            _WARMUP_LOCK.release()
 
     threading.Thread(target=_task, name="ocr-warmup", daemon=True).start()
 
 
-def finalize_ocr_batch_memory():
-    """Unload OCR/NER and return the process to a stable idle footprint after a queue."""
+OCR_IDLE_UNLOAD_SECONDS = 240
+
+
+def finalize_ocr_batch_memory(*, force_release: bool = False, async_trim: bool = True):
+    """Return the process to a stable idle footprint after a queue or idle timeout."""
     governor = MemoryGovernor(resource_profile_from_environment())
-    return governor.finalize_batch(_release_all_inference_engines)
+    return governor.finalize_batch(
+        _release_all_inference_engines,
+        force_release=force_release,
+        async_trim=async_trim,
+    )
 
 
 def prepare_ocr_memory_budget():
@@ -94,11 +162,32 @@ class OCRWorker(QThread):
         pdf_path: str,
         cache_dir: str | Path | None = None,
         sha256: str | None = None,
+        expected_stat: tuple[int, int] | None = None,
     ):
         super().__init__()
         self.pdf_path = pdf_path
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.sha256 = str(sha256).strip() if sha256 else None
+        self.expected_stat = (
+            (int(expected_stat[0]), int(expected_stat[1]))
+            if expected_stat is not None
+            else None
+        )
+        self._completed: bool = False
+        self._result_payload = None
+        self._error_message: str | None = None
+
+    def _emit_success(self, payload) -> None:
+        self._result_payload = payload
+        self._error_message = None
+        self._completed = True
+        self.text_ready.emit(payload)
+
+    def _emit_error(self, message: str) -> None:
+        self._result_payload = None
+        self._error_message = str(message)
+        self._completed = True
+        self.error.emit(self._error_message)
 
     def run(self):
         _lower_worker_priority()
@@ -107,9 +196,12 @@ class OCRWorker(QThread):
         try:
             if profile.economy_memory_policy:
                 self.progress.emit(1, "Ожидание свободного тяжёлого слота...")
-                task_started = COORDINATOR.wait_start("ocr", timeout=30.0, poll=0.2)
+                task_started = COORDINATOR.wait_start("ocr", timeout=30.0, poll=0.2, should_cancel=self.isInterruptionRequested)
                 if not task_started:
-                    self.error.emit(
+                    if self.isInterruptionRequested():
+                        self._completed = True
+                        return
+                    self._emit_error(
                         "Экономный режим: другая тяжёлая операция выполняется слишком долго. "
                         "Повторите импорт после её завершения."
                     )
@@ -118,7 +210,7 @@ class OCRWorker(QThread):
                 decision = prepare_ocr_memory_budget()
                 if not decision.allow_heavy_task:
                     current_mb = decision.current_bytes / (1024 * 1024)
-                    self.error.emit(
+                    self._emit_error(
                         f"Недостаточно свободной памяти для безопасного OCR: приложение использует {current_mb:.0f} МБ. "
                         "Закройте лишние окна/программы и повторите импорт."
                     )
@@ -128,30 +220,41 @@ class OCRWorker(QThread):
             from app.parser_cache import ParserCache
 
             if self.isInterruptionRequested():
+                self._completed = True
                 return
 
+            before_stat = _pdf_stat_signature(self.pdf_path)
+            lookup_sha256 = self.sha256
+            if self.expected_stat is not None and before_stat != self.expected_stat:
+                logger.warning(
+                    "PDF изменился после preflight, устаревший SHA-256 отброшен: %s",
+                    Path(self.pdf_path).name,
+                )
+                lookup_sha256 = None
+
             cache = ParserCache(self.cache_dir) if self.cache_dir else None
-            cache_key = self.sha256 or ""
+            cache_key = lookup_sha256 or ""
             if cache is not None:
                 self.progress.emit(2, "Проверка кэша распознавания...")
                 try:
                     cache_key, cached_ocr = cache.load_ocr(
-                        self.pdf_path, cache_key=self.sha256
+                        self.pdf_path, cache_key=lookup_sha256
                     )
                 except OSError:
-                    cache_key, cached_ocr = self.sha256 or "", None
+                    cache_key, cached_ocr = lookup_sha256 or "", None
                 if cached_ocr is not None:
                     self.progress.emit(55, "OCR взят из локального кэша.")
-                    self.text_ready.emit(cached_ocr)
+                    self._emit_success(cached_ocr)
                     return
             else:
-                cache_key = self.sha256 or ""
+                cache_key = lookup_sha256 or ""
 
             from app.document_parser import DocumentParser
 
             self.progress.emit(2, "Подготовка OCR...")
             ocr = OCR()
             if self.isInterruptionRequested():
+                self._completed = True
                 return
 
             def _progress_callback(val: int, msg: str) -> None:
@@ -159,22 +262,46 @@ class OCRWorker(QThread):
                     raise InterruptedError("OCR interrupted")
                 self.progress.emit(val, msg)
 
-            ocr_data = ocr.recognize_pdf(
-                self.pdf_path,
-                progress_callback=_progress_callback,
-                sufficiency_check=DocumentParser.is_extraction_sufficient,
-            )
+            rec_kwargs = {
+                "progress_callback": _progress_callback,
+                "sufficiency_check": DocumentParser.is_extraction_sufficient,
+            }
+            try:
+                sig = inspect.signature(ocr.recognize_pdf)
+                if "should_cancel" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                ):
+                    rec_kwargs["should_cancel"] = self.isInterruptionRequested
+            except (TypeError, ValueError):
+                rec_kwargs["should_cancel"] = self.isInterruptionRequested
+
+            ocr_data = ocr.recognize_pdf(self.pdf_path, **rec_kwargs)
             if self.isInterruptionRequested():
+                self._completed = True
                 return
             if not ocr_data.get("text", "").strip():
                 raise OCRError("Не удалось распознать текст документа.")
 
-            if cache is not None:
+            after_stat = _pdf_stat_signature(self.pdf_path)
+            file_changed = (
+                before_stat is None
+                or after_stat is None
+                or after_stat != before_stat
+            )
+            if file_changed:
+                logger.warning(
+                    "PDF изменился во время OCR, запись в ParserCache пропущена: %s",
+                    Path(self.pdf_path).name,
+                )
+                ocr_data = dict(ocr_data)
+                ocr_data["_skip_cache_save"] = True
+            elif cache is not None:
                 try:
                     cache_key = cache.save_ocr(
                         self.pdf_path,
                         ocr_data,
-                        cache_key=cache_key or self.sha256 or None,
+                        cache_key=cache_key or lookup_sha256 or None,
                     )
                     ocr_data = dict(ocr_data)
                     ocr_data["_cache_key"] = cache_key
@@ -182,10 +309,12 @@ class OCRWorker(QThread):
                     pass
 
             self.progress.emit(55, "OCR завершён.")
-            self.text_ready.emit(ocr_data)
+            self._emit_success(ocr_data)
         except (InterruptedError, Exception) as error:
             if not self.isInterruptionRequested():
-                self.error.emit(str(error))
+                self._emit_error(str(error))
+            else:
+                self._completed = True
         finally:
             if task_started:
                 COORDINATOR.finish("ocr")
@@ -228,15 +357,20 @@ class ParserWorker(QThread):
                 correction_memory.cache_key() if correction_memory else None
             )
             cache_key = ""
+            skip_cache_save = False
             if isinstance(self.ocr_data, dict):
                 cache_key = str(self.ocr_data.get("_cache_key", "") or "")
+                skip_cache_save = bool(self.ocr_data.get("_skip_cache_save", False))
 
-            if cache is not None:
+            effective_file_name = self.file_name or Path(self.pdf_path).name
+
+            if cache is not None and not skip_cache_save:
                 try:
                     cached = cache.load_parse(
                         self.pdf_path,
                         parser_version=parser_cache_version,
                         cache_key=cache_key or None,
+                        file_name=effective_file_name,
                     )
                 except OSError:
                     cached = None
@@ -257,8 +391,11 @@ class ParserWorker(QThread):
                 return
             self.progress.emit(88, "Проверка результата...")
             diagnostics = compact_parser_diagnostics(asdict(parser.last_diagnostics))
+            save_parser_cache_version = get_parser_cache_version(
+                correction_memory.cache_key() if correction_memory else None
+            )
 
-            if cache is not None:
+            if cache is not None and not skip_cache_save:
                 try:
                     if not cache_key:
                         cache_key = cache.save_ocr(self.pdf_path, self.ocr_data)
@@ -266,8 +403,9 @@ class ParserWorker(QThread):
                         self.pdf_path,
                         request,
                         diagnostics,
-                        parser_version=parser_cache_version,
+                        parser_version=save_parser_cache_version,
                         cache_key=cache_key,
+                        file_name=effective_file_name,
                     )
                 except OSError:
                     pass

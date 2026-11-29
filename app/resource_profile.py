@@ -73,6 +73,70 @@ class ResourceProfile:
         )
 
 
+def detect_physical_cpu_count(logical_cpus: int | None = None) -> int:
+    """Return physical CPU core count without requiring psutil."""
+    fallback = max(1, int(logical_cpus or os.cpu_count() or 1))
+    try:
+        if platform.system() == "Windows":
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            func = getattr(kernel32, "GetLogicalProcessorInformationEx", None)
+            if func is not None:
+                from ctypes import wintypes
+
+                length = wintypes.DWORD(0)
+                func.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+                func.restype = wintypes.BOOL
+                func(0, None, ctypes.byref(length))
+                if length.value > 0:
+                    buf = (ctypes.c_ubyte * int(length.value))()
+                    if func(0, ctypes.byref(buf), ctypes.byref(length)):
+                        cores = 0
+                        offset = 0
+                        limit = int(length.value)
+                        while offset + 8 <= limit:
+                            relationship = ctypes.c_uint32.from_buffer(buf, offset).value
+                            size = ctypes.c_uint32.from_buffer(buf, offset + 4).value
+                            if size <= 0 or offset + size > limit:
+                                break
+                            if relationship == 0:
+                                cores += 1
+                            offset += size
+                        if cores > 0:
+                            return cores
+    except Exception:
+        pass
+    return fallback
+
+
+def resolve_direct_onnx_workers(available_cores: int, mode: str) -> tuple[int, int]:
+    """Return default (intra_op_threads, rec_workers) for DirectOnnxOcrEngine."""
+    cores = max(1, int(available_cores or 1))
+    norm_mode = normalize_performance_mode(mode)
+    if cores <= 2:
+        return 1, 1
+    if norm_mode == "performance":
+        if cores >= 6:
+            return 2, 2
+        if cores >= 4:
+            return 1, 2
+        return 1, 1
+    if cores >= 4:
+        return 1, 2
+    return 1, 1
+
+
+def effective_rec_workers(available_cores: int, mode: str) -> int:
+    """Return runtime rec_workers honoring DOCUMENT_REGISTRY_DIRECT_ONNX_REC_WORKERS."""
+    raw = os.environ.get("DOCUMENT_REGISTRY_DIRECT_ONNX_REC_WORKERS", "").strip()
+    if raw:
+        try:
+            return max(1, min(4, int(raw)))
+        except ValueError:
+            pass
+    _cpu_threads, rec_workers = resolve_direct_onnx_workers(available_cores, mode)
+    return rec_workers
+
+
 def detect_total_memory_bytes() -> int:
     """Return total physical memory without requiring psutil."""
     try:

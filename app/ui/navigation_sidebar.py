@@ -1,4 +1,5 @@
-from PySide6.QtCore import Signal, Qt
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -10,7 +11,18 @@ from PySide6.QtWidgets import (
 )
 
 from app import __version__
-from app.ui.styles import SIDEBAR_COLOR
+from app.ui.styles import COLORS, SIDEBAR_COLOR
+from app.ui.svg_icons import svg_icon
+
+
+_STATUS_LEVEL_COLORS = {
+    "idle": "#34D399",
+    "ok": "#34D399",
+    "busy": "#60A5FA",
+    "info": "#60A5FA",
+    "warning": "#FBBF24",
+    "error": "#F87171",
+}
 
 
 class NavigationSidebar(QFrame):
@@ -66,14 +78,17 @@ class NavigationSidebar(QFrame):
         layout.addWidget(nav_label)
         layout.addSpacing(2)
 
-        for page, icon, text in (
+        for page, _icon, text in (
             ("registry", "▤", "Реестр"),
-            ("documents", "▱", "Документы"),
+            ("documents", "◫", "Документы"),
+            ("notes", "✎", "Заметки"),
             ("history", "◷", "История"),
             ("shahmatka", "▦", "Шахматка"),
             ("settings", "⚙", "Настройки"),
         ):
-            button = self._create_button(icon, text)
+            button = self._create_button("", f"  {text}")
+            button.setIconSize(QSize(16, 16))
+            button.setIcon(self._build_nav_icon(page, "#94A3B8"))
             button.clicked.connect(
                 lambda checked=False, name=page: self.page_requested.emit(name)
             )
@@ -91,32 +106,53 @@ class NavigationSidebar(QFrame):
         footer_layout.setSpacing(3)
         status_line = QHBoxLayout()
         status_line.setSpacing(7)
-        status_dot = QLabel("●")
-        status_dot.setStyleSheet("color:#34D399; font-size:9px; border:none;")
-        status_text = QLabel("Система готова")
-        status_text.setStyleSheet("color:#E2E8F0; font-size:10px; font-weight:650; border:none;")
-        status_line.addWidget(status_dot)
-        status_line.addWidget(status_text)
-        status_line.addStretch()
+        self.status_dot = QLabel("●")
+        self.status_dot.setStyleSheet(
+            f"color:{_STATUS_LEVEL_COLORS['idle']}; font-size:9px; border:none;"
+        )
+        self.status_text = QLabel("Готово")
+        self.status_text.setWordWrap(False)
+        self.status_text.setStyleSheet(
+            "color:#E2E8F0; font-size:10px; font-weight:650; border:none;"
+        )
+        status_line.addWidget(self.status_dot)
+        status_line.addWidget(self.status_text, 1)
         footer_layout.addLayout(status_line)
         version = QLabel(f"Document Registry · v{__version__}")
-        version.setStyleSheet("color:#64748B; font-size:9px; border:none;")
+        version.setStyleSheet(
+            f"color:{COLORS['text_secondary']}; font-size:9px; border:none;"
+        )
         footer_layout.addWidget(version)
         layout.addWidget(footer)
 
+    def set_system_status(self, text: str, level: str = "idle") -> None:
+        normalized = str(text or "").strip() or "Готово"
+        dot_color = _STATUS_LEVEL_COLORS.get(str(level or "idle").lower(), _STATUS_LEVEL_COLORS["idle"])
+        self.status_dot.setStyleSheet(f"color:{dot_color}; font-size:9px; border:none;")
+        self.status_text.setText(normalized)
+        self.status_text.setToolTip(normalized)
+
     @staticmethod
     def _create_button(icon: str, text: str) -> QPushButton:
-        button = QPushButton(f"{icon}    {text}")
+        label = f"{icon}    {text}" if icon else text
+        button = QPushButton(label)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
         button.setMinimumHeight(44)
         button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         return button
 
+    @staticmethod
+    def _build_nav_icon(page: str, color_hex: str) -> QIcon:
+        icon_name = page if page in {"registry", "documents", "notes", "history", "shahmatka", "settings"} else "settings"
+        return svg_icon(icon_name, color_hex, 16)
+
     def set_active(self, page: str):
         for name, button in self._buttons.items():
+            active = name == page
             button.setStyleSheet(
-                self._active_style() if name == page else self._idle_style()
+                self._active_style() if active else self._idle_style()
             )
+            button.setIcon(self._build_nav_icon(name, "#FFFFFF" if active else "#94A3B8"))
 
     @staticmethod
     def _idle_style() -> str:

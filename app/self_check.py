@@ -31,12 +31,44 @@ class SelfCheckResult:
 
 REQUIRED_IMPORTS: tuple[tuple[str, str], ...] = (
     ("PySide6", "GUI"),
+    ("PySide6.QtSvg", "Qt SVG"),
     ("numpy", "NumPy"),
+    ("cv2", "OpenCV"),
     ("pymupdf", "PyMuPDF"),
     ("onnxruntime", "ONNX Runtime"),
-    ("paddleocr", "PaddleOCR"),
+    ("pyclipper", "PyClipper"),
+    ("yaml", "PyYAML"),
     ("openpyxl", "Excel export"),
 )
+
+
+def _check_svg_render() -> CheckItem:
+    try:
+        from PySide6.QtCore import QByteArray, QRectF
+        from PySide6.QtGui import QImage, QPainter
+        from PySide6.QtSvg import QSvgRenderer
+
+        svg_data = (
+            b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+            b'<rect x="2" y="2" width="12" height="12" fill="#2563EB"/>'
+            b"</svg>"
+        )
+        renderer = QSvgRenderer(QByteArray(svg_data))
+        if not renderer.isValid():
+            return CheckItem("qt:svg_render", False, "QSvgRenderer invalid")
+        image = QImage(16, 16, QImage.Format.Format_ARGB32)
+        image.fill(0)
+        painter = QPainter(image)
+        renderer.render(painter, QRectF(0, 0, 16, 16))
+        painter.end()
+        has_pixels = any(image.pixelColor(8, 8).getRgb()[:3])
+        return CheckItem(
+            "qt:svg_render",
+            bool(has_pixels),
+            "QtSvg rasterization OK" if has_pixels else "QtSvg produced empty image",
+        )
+    except Exception as error:
+        return CheckItem("qt:svg_render", False, f"QtSvg render failed: {error}")
 
 
 def _check_imports(imports: Iterable[tuple[str, str]]) -> list[CheckItem]:
@@ -82,12 +114,14 @@ def perform_self_check(
     models_root = paths.models / "paddle" / "official_models"
     required_models = (
         models_root / "PP-OCRv5_mobile_det_onnx" / "inference.onnx",
+        models_root / "PP-OCRv5_mobile_det_onnx" / "inference.yml",
         models_root / "eslav_PP-OCRv5_mobile_rec_onnx" / "inference.onnx",
+        models_root / "eslav_PP-OCRv5_mobile_rec_onnx" / "inference.yml",
     )
     for model_file in required_models:
         items.append(
             CheckItem(
-                f"model:{model_file.parent.name}",
+                f"model:{model_file.parent.name}:{model_file.name}",
                 model_file.is_file(),
                 str(model_file),
             )
@@ -95,6 +129,7 @@ def perform_self_check(
 
     if check_imports:
         items.extend(_check_imports(REQUIRED_IMPORTS))
+        items.append(_check_svg_render())
 
     return SelfCheckResult(ok=all(item.ok for item in items), items=items)
 
@@ -104,25 +139,54 @@ def perform_ocr_runtime_self_check(paths: AppPaths | None = None) -> SelfCheckRe
     """Initialize the real OCR engine without processing a document.
 
     This is intentionally separate from the lightweight self-check because it
-    loads PaddleOCR/ONNX models. The Windows build invokes it once after copying
-    external models, catching missing PyInstaller PaddleX pipeline resources
-    before a release ZIP is created.
+    loads ONNX OCR models and verifies PyMuPDF store shrinkage before a
+    release ZIP is created.
     """
     paths = ensure_runtime_directories(paths or get_app_paths())
     items: list[CheckItem] = []
     try:
+        import numpy as np
         from app.ocr import OCR
 
         engine = OCR()._get_engine()
+        engine_name = type(engine).__name__ if engine is not None else "None"
         items.append(
             CheckItem(
                 "ocr:runtime",
                 engine is not None,
-                "PaddleOCR pipeline initialized",
+                f"OCR runtime initialized ({engine_name})",
+            )
+        )
+        if engine is not None:
+            smoke_image = np.full((64, 160, 3), 255, dtype=np.uint8)
+            smoke_result = engine.predict(smoke_image)
+            items.append(
+                CheckItem(
+                    "ocr:smoke_predict",
+                    smoke_result is not None,
+                    "OCR smoke predict succeeded",
+                )
+            )
+    except Exception as error:
+        items.append(CheckItem("ocr:runtime", False, str(error)))
+        return SelfCheckResult(ok=False, items=items)
+
+    try:
+        import pymupdf
+
+        tools = getattr(pymupdf, "TOOLS", None)
+        shrink = getattr(tools, "store_shrink", None)
+        shrink_ok = callable(shrink)
+        items.append(
+            CheckItem(
+                "pymupdf:store_shrink",
+                shrink_ok,
+                "pymupdf.TOOLS.store_shrink available" if shrink_ok else "pymupdf.TOOLS.store_shrink missing",
             )
         )
     except Exception as error:
-        items.append(CheckItem("ocr:runtime", False, str(error)))
+        items.append(CheckItem("pymupdf:store_shrink", False, str(error)))
+
     return SelfCheckResult(ok=all(item.ok for item in items), items=items)
 
 

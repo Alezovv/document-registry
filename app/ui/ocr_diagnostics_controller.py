@@ -5,6 +5,8 @@ import logging
 from PySide6.QtCore import QObject, QThread, Signal
 from PySide6.QtWidgets import QMessageBox
 
+from app.background_task_coordinator import COORDINATOR
+from app.resource_profile import resource_profile_from_environment
 from app.self_check import perform_ocr_runtime_self_check
 
 logger = logging.getLogger(__name__)
@@ -14,7 +16,16 @@ class _OcrDiagnosticThread(QThread):
     completed = Signal(bool, str)
 
     def run(self) -> None:
+        task_started = False
         try:
+            if resource_profile_from_environment().economy_memory_policy:
+                task_started = COORDINATOR.try_start("ocr_diagnostics")
+                if not task_started:
+                    self.completed.emit(
+                        False,
+                        "Не удалось запустить проверку OCR: выполняется другая тяжёлая операция (OCR/backup).",
+                    )
+                    return
             result = perform_ocr_runtime_self_check()
             details = "\n".join(
                 ("OK: " if item.ok else "ERROR: ") + item.details
@@ -24,6 +35,9 @@ class _OcrDiagnosticThread(QThread):
         except Exception as error:
             logger.exception("OCR diagnostic failed")
             self.completed.emit(False, str(error) or "Не удалось проверить OCR.")
+        finally:
+            if task_started:
+                COORDINATOR.finish("ocr_diagnostics")
 
 
 class OcrDiagnosticsController(QObject):
@@ -38,10 +52,17 @@ class OcrDiagnosticsController(QObject):
         if self._thread is not None and self._thread.isRunning():
             self.toast("OCR", "Проверка OCR уже выполняется.", "info")
             return
+        if resource_profile_from_environment().economy_memory_policy and COORDINATOR.is_busy():
+            self.toast(
+                "OCR",
+                "Дождитесь завершения текущей тяжёлой операции OCR/backup.",
+                "info",
+            )
+            return
 
         self.toast(
             "OCR",
-            "Проверяем модели и запуск PaddleOCR. Программой можно продолжать пользоваться.",
+            "Проверяем модели и запуск локального OCR (ONNX). Программой можно продолжать пользоваться.",
             "info",
         )
         thread = _OcrDiagnosticThread(self)
@@ -56,7 +77,7 @@ class OcrDiagnosticsController(QObject):
         if parent is None or getattr(parent, "_is_closing", False):
             return
         if ok:
-            self.toast("OCR", "OCR работает: PaddleOCR и модели успешно инициализированы.", "success")
+            self.toast("OCR", "OCR работает: локальный OCR (ONNX) и модели успешно инициализированы.", "success")
             QMessageBox.information(
                 parent,
                 "Проверка OCR",

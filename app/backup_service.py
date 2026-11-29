@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -11,15 +12,15 @@ import tempfile
 import zipfile
 from typing import Callable
 
-from app.archive_safety import validate_archive_member_paths
+from app.archive_safety import (
+    MAX_ARCHIVE_FILES,
+    MAX_ARCHIVE_SINGLE_FILE_BYTES,
+    MAX_ARCHIVE_TOTAL_BYTES,
+    validate_archive_member_paths,
+)
 from app.database import Database
 from app.db_migrations import CURRENT_SCHEMA_VERSION, migrate_database
 from app.document_service import DocumentService
-from app.updater_main import (
-    MAX_ARCHIVE_FILES,
-    MAX_ARCHIVE_TOTAL_BYTES,
-    MAX_ARCHIVE_SINGLE_FILE_BYTES,
-)
 
 
 
@@ -43,6 +44,7 @@ class BackupResult:
     size_bytes: int
     verified: bool = False
     verified_at: str = ""
+    missing_document_count: int = 0
 
 
 class BackupService:
@@ -106,18 +108,24 @@ class BackupService:
         if destination.suffix.lower() != ".zip":
             destination = destination.with_suffix(".zip")
 
-        document_paths = [entry.path for entry in self.documents.list_document_entries()]
-        trash_paths = (
-            [p for p in self.documents.trash_dir.rglob("*") if p.is_file()]
-            if self.documents.trash_dir.exists()
-            else []
-        )
-        self._ensure_free_space(destination.parent, document_paths, trash_paths)
-
         with tempfile.TemporaryDirectory(prefix="registry_backup_") as temp_dir_name:
             temp_dir = Path(temp_dir_name)
             db_snapshot = temp_dir / "requests.db"
+            # Snapshot SQLite first, then collect documents/trash so any record
+            # committed into the DB snapshot already has its PDF on disk.
             self._snapshot_database(db_snapshot)
+
+            document_paths = [entry.path for entry in self.documents.list_document_entries()]
+            trash_paths = (
+                [
+                    p
+                    for p in self.documents.trash_dir.rglob("*")
+                    if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".pdf"
+                ]
+                if self.documents.trash_dir.exists()
+                else []
+            )
+            self._ensure_free_space(destination.parent, document_paths, trash_paths)
 
             manifest = {
                 "format_version": BACKUP_FORMAT_VERSION,
@@ -170,6 +178,7 @@ class BackupService:
         except OSError:
             size_bytes = 0
         verified_at = str(verification.get("verified_at", ""))
+        missing_document_count = int(verification.get("missing_document_count", 0) or 0)
         result = BackupResult(
             destination,
             len(document_paths),
@@ -177,6 +186,7 @@ class BackupService:
             size_bytes,
             verified=True,
             verified_at=verified_at,
+            missing_document_count=missing_document_count,
         )
         if update_health:
             self._write_health(result)
@@ -269,6 +279,7 @@ class BackupService:
                         raise BackupError(f"Архив повреждён: {member.filename} ({crc_err})") from crc_err
 
                 files = [info.filename for info in members if not info.is_dir()]
+                self._validate_archive_layout(members)
                 document_count = sum(1 for name in files if name.startswith("documents/"))
                 trash_count = sum(1 for name in files if name.startswith("trash/"))
                 expected_documents = int(manifest.get("document_count", 0) or 0)
@@ -281,6 +292,7 @@ class BackupService:
                     raise BackupError(
                         f"Число файлов корзины в backup не совпадает с manifest: {trash_count} != {expected_trash}."
                     )
+                missing_documents: list[str] = []
                 with tempfile.TemporaryDirectory(prefix="registry_backup_verify_") as temp_dir_name:
                     db_path = Path(temp_dir_name) / "requests.db"
                     # Stream only the embedded DB to disk with size enforcement.
@@ -292,6 +304,28 @@ class BackupService:
                                 raise BackupError("База данных в архиве превышает допустимый размер.")
                             target.write(chunk)
                     self._validate_database(db_path)
+                    archived_doc_names = {
+                        Path(name.replace("\\", "/")).name.casefold()
+                        for name in files
+                        if name.replace("\\", "/").startswith("documents/")
+                    }
+                    with closing(sqlite3.connect(db_path, timeout=10.0)) as conn:
+                        req_cols = {
+                            row[1]
+                            for row in conn.execute("PRAGMA table_info(requests)").fetchall()
+                        }
+                        if "source_document" in req_cols:
+                            rows = conn.execute(
+                                "SELECT id, source_document FROM requests "
+                                "WHERE source_document IS NOT NULL AND TRIM(source_document) != '' "
+                                "ORDER BY id"
+                            ).fetchall()
+                        else:
+                            rows = []
+                    for req_id, raw_doc in rows:
+                        ref_name = self.documents.reference_name(str(raw_doc or ""))
+                        if not ref_name or ref_name.casefold() not in archived_doc_names:
+                            missing_documents.append(f"#{req_id}: {ref_name or raw_doc}")
         except BackupError:
             raise
         except (OSError, zipfile.BadZipFile) as error:
@@ -302,6 +336,8 @@ class BackupService:
             "verified_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "document_count": int(manifest.get("document_count", 0) or 0),
             "trash_count": int(manifest.get("trash_count", 0) or 0),
+            "missing_documents": missing_documents,
+            "missing_document_count": len(missing_documents),
         }
 
     def verification_info(self) -> dict[str, object]:
@@ -311,11 +347,56 @@ class BackupService:
             return {}
         return payload if isinstance(payload, dict) else {}
 
+    def _create_pre_restore_safety_backup(
+        self,
+        *,
+        exclude_path: Path | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+        keep: int = 3,
+    ) -> Path | None:
+        live_db = Path(self.database.db_path)
+        if not live_db.is_file():
+            return None
+        backups_dir = self.default_backups_dir
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        safety_path = backups_dir / f"pre_restore_{stamp}.zip"
+        idx = 2
+        while safety_path.exists():
+            safety_path = backups_dir / f"pre_restore_{stamp}_{idx}.zip"
+            idx += 1
+        self.create_backup(
+            safety_path,
+            update_health=False,
+            should_cancel=should_cancel,
+        )
+        resolved_exclude = exclude_path.resolve(strict=False) if exclude_path is not None else None
+        try:
+            candidates = sorted(
+                (
+                    p
+                    for p in backups_dir.glob("pre_restore_*.zip")
+                    if p.is_file()
+                    and (resolved_exclude is None or p.resolve(strict=False) != resolved_exclude)
+                ),
+                key=lambda p: (p.stat().st_mtime_ns, p.name),
+                reverse=True,
+            )
+            for stale in candidates[max(1, int(keep)):]:
+                try:
+                    stale.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return safety_path
+
     def restore_backup(
         self,
         backup_path: str | Path,
         *,
         should_cancel: Callable[[], bool] | None = None,
+        create_safety_backup: bool = True,
     ) -> None:
         path = Path(backup_path).expanduser().resolve(strict=False)
         # Cancellation is allowed only during preflight/extraction. Once the live
@@ -329,6 +410,7 @@ class BackupService:
             extracted.mkdir()
             try:
                 with zipfile.ZipFile(path, "r") as archive:
+                    self._validate_archive_layout(archive.infolist())
                     self._safe_extract(archive, extracted, should_cancel=should_cancel)
             except Exception as error:
                 if isinstance(error, BackupError):
@@ -351,6 +433,12 @@ class BackupService:
                         f"Не удалось обновить схему базы данных из резервной копии ({incoming_schema} -> {CURRENT_SCHEMA_VERSION}): {error}"
                     ) from error
                 self._validate_database(incoming_db)
+
+            if create_safety_backup:
+                self._create_pre_restore_safety_backup(
+                    exclude_path=path,
+                    should_cancel=should_cancel,
+                )
 
             rollback = temp_dir / "rollback"
             rollback.mkdir()
@@ -440,6 +528,7 @@ class BackupService:
             "size_bytes": int(result.size_bytes),
             "document_count": int(result.document_count),
             "trash_count": int(result.trash_count),
+            "missing_document_count": int(result.missing_document_count),
         }
         temp: Path | None = None
         temp_fd: int | None = None
@@ -624,6 +713,39 @@ class BackupService:
                 shutil.rmtree(staged, ignore_errors=True)
 
     @staticmethod
+    def _validate_archive_pdf_members(members: list[zipfile.ZipInfo]) -> None:
+        for member in members:
+            if member.is_dir():
+                continue
+            normalized = str(member.filename or "").replace("\\", "/")
+            if normalized.startswith(("documents/", "trash/")) and not normalized.lower().endswith(".pdf"):
+                raise BackupError(
+                    f"В каталогах documents/ и trash/ резервной копии допустимы только PDF-файлы: {member.filename}"
+                )
+
+    @staticmethod
+    def _validate_archive_layout(members: list[zipfile.ZipInfo]) -> None:
+        BackupService._validate_archive_pdf_members(members)
+        for member in members:
+            if member.is_dir():
+                continue
+            normalized = str(member.filename or "").replace("\\", "/")
+            if normalized in ("manifest.json", "database/requests.db"):
+                continue
+            parts = [part for part in normalized.split("/") if part]
+            if len(parts) == 2 and parts[0] == "documents" and parts[1].lower().endswith(".pdf"):
+                continue
+            if len(parts) >= 2 and parts[0] == "trash" and parts[-1].lower().endswith(".pdf"):
+                continue
+            raise BackupError(
+                f"Недопустимый файл в архиве резервной копии: {member.filename}"
+            )
+
+    @staticmethod
+    def _validate_restore_archive_layout(members: list[zipfile.ZipInfo]) -> None:
+        BackupService._validate_archive_layout(members)
+
+    @staticmethod
     def _safe_extract(
         archive: zipfile.ZipFile,
         destination: Path,
@@ -636,6 +758,7 @@ class BackupService:
                 f"В архиве резервной копии слишком много файлов ({len(members)} > {MAX_ARCHIVE_FILES})."
             )
         member_paths = validate_archive_member_paths(members, destination, BackupError)
+        BackupService._validate_archive_pdf_members(members)
         total_size = 0
         for member in members:
             if member.file_size > MAX_ARCHIVE_SINGLE_FILE_BYTES:

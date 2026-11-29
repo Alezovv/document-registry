@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import asdict, dataclass
+from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
+import tempfile
 from typing import Callable, Iterable
 
-CURRENT_SCHEMA_VERSION = 8
+CURRENT_SCHEMA_VERSION = 9
 
 PRESERVED_REQUEST_COLUMNS = (
     "id", "received_date", "due_date", "completed_date", "from_department",
@@ -154,6 +157,8 @@ def expected_tables_for_schema(schema_version: int) -> set[str]:
         tables.add("request_parser_metadata")
     if schema_version >= 8:
         tables.update({"cases", "case_requests"})
+    if schema_version >= 9:
+        tables.add("notes")
     return tables
 
 
@@ -417,6 +422,26 @@ def _migration_7_to_8(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migration_8_to_9(conn: sqlite3.Connection) -> None:
+    """Add standalone user notes table and index for schema v9."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL DEFAULT '',
+            content TEXT NOT NULL DEFAULT '',
+            is_pinned INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_notes_pin_updated "
+        "ON notes (is_pinned DESC, updated_at DESC)"
+    )
+
+
 def _ensure_compatibility_shape(conn: sqlite3.Connection, target_schema: int) -> None:
     _migration_0_to_1(conn)
     if target_schema >= 2:
@@ -433,6 +458,8 @@ def _ensure_compatibility_shape(conn: sqlite3.Connection, target_schema: int) ->
         _migration_6_to_7(conn)
     if target_schema >= 8:
         _migration_7_to_8(conn)
+    if target_schema >= 9:
+        _migration_8_to_9(conn)
 
 
 _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
@@ -444,6 +471,7 @@ _MIGRATIONS: dict[int, Callable[[sqlite3.Connection], None]] = {
     5: _migration_5_to_6,
     6: _migration_6_to_7,
     7: _migration_7_to_8,
+    8: _migration_8_to_9,
 }
 
 
@@ -656,6 +684,15 @@ def compare_database_for_rollback(
                 if "request_history" in tables
                 else 0
             )
+
+            if target_schema < 9 and "notes" in tables:
+                notes_count = int(conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
+                affected_records += notes_count
+                if notes_count:
+                    warnings.append(
+                        f"Откат схемы удалит {notes_count} заметок из раздела «Заметки». "
+                        "Запросы и PDF останутся в реестре."
+                    )
 
             if target_schema < 8 and ("cases" in tables or "case_requests" in tables):
                 case_count = (
@@ -874,6 +911,24 @@ def validate_database(
                         + ", ".join(sorted(missing_link_columns))
                     )
 
+            if validation_schema >= 9:
+                if "notes" not in tables:
+                    raise DatabaseMigrationError("В БД отсутствует таблица заметок: notes")
+                required_note_columns = {
+                    "id",
+                    "title",
+                    "content",
+                    "is_pinned",
+                    "created_at",
+                    "updated_at",
+                }
+                missing_note_columns = required_note_columns - _column_names(conn, "notes")
+                if missing_note_columns:
+                    raise DatabaseMigrationError(
+                        "В таблице notes отсутствуют поля: "
+                        + ", ".join(sorted(missing_note_columns))
+                    )
+
             required_request_columns = {
                 "id",
                 "received_date",
@@ -1003,9 +1058,9 @@ def _rebuild_tables_for_target_schema(conn: sqlite3.Connection, target_schema: i
         ("received_date", "TEXT NOT NULL", "COALESCE(received_date, '')"),
     ]
     if target_schema >= 3:
-        req_defs.append(("due_date", "TEXT DEFAULT ''", "COALESCE(due_date, '')"))
+        req_defs.append(("due_date", "TEXT DEFAULT ''", "due_date"))
     if target_schema >= 4:
-        req_defs.append(("completed_date", "TEXT DEFAULT ''", "COALESCE(completed_date, '')"))
+        req_defs.append(("completed_date", "TEXT DEFAULT ''", "completed_date"))
     req_defs.extend(
         [
             ("from_department", "TEXT", "from_department"),
@@ -1013,7 +1068,7 @@ def _rebuild_tables_for_target_schema(conn: sqlite3.Connection, target_schema: i
             ("from_person", "TEXT", "from_person"),
             ("to_person", "TEXT", "to_person"),
             ("request_subject", "TEXT", "request_subject"),
-            ("note", "TEXT DEFAULT ''", "COALESCE(note, '')"),
+            ("note", "TEXT DEFAULT ''", "note"),
             ("status", "TEXT NOT NULL DEFAULT 'Новый'", "COALESCE(status, 'Новый')"),
             ("source_document", "TEXT", "source_document"),
             ("created_at", "TEXT DEFAULT CURRENT_TIMESTAMP", "created_at"),
@@ -1102,6 +1157,9 @@ def downgrade_database(
 
                 _drop_fts_triggers(conn)
                 conn.execute("DROP TABLE IF EXISTS request_fts")
+                if target_schema < 9:
+                    conn.execute("DROP INDEX IF EXISTS idx_notes_pin_updated")
+                    conn.execute("DROP TABLE IF EXISTS notes")
                 if target_schema < 8:
                     # Drop memberships first because they reference both tables.
                     # This explicitly discards only the new feature's metadata.
@@ -1127,6 +1185,8 @@ def downgrade_database(
                     _migration_6_to_7(conn)
                 if target_schema >= 8:
                     _migration_7_to_8(conn)
+                if target_schema >= 9:
+                    _migration_8_to_9(conn)
 
                 conn.execute(f"PRAGMA user_version = {int(target_schema)}")
                 conn.commit()
@@ -1145,12 +1205,71 @@ def downgrade_database(
     )
 
 
+def _create_migration_snapshot(
+    database: Path,
+    *,
+    current_version: int,
+    target_version: int,
+    backups_root: Path,
+    keep: int = 5,
+) -> Path:
+    migrations_dir = Path(backups_root) / "migrations"
+    migrations_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    target = migrations_dir / f"requests_v{current_version}_to_v{target_version}_{stamp}.db"
+    suffix_idx = 2
+    while target.exists():
+        target = migrations_dir / f"requests_v{current_version}_to_v{target_version}_{stamp}_{suffix_idx}.db"
+        suffix_idx += 1
+
+    temp_fd, temp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".part", dir=migrations_dir
+    )
+    os.close(temp_fd)
+    temp_path = Path(temp_name)
+    try:
+        src_conn = None
+        dst_conn = None
+        try:
+            src_conn = sqlite3.connect(database, timeout=30.0)
+            dst_conn = sqlite3.connect(temp_path, timeout=30.0)
+            src_conn.backup(dst_conn)
+        finally:
+            if dst_conn is not None:
+                dst_conn.close()
+            if src_conn is not None:
+                src_conn.close()
+        os.replace(temp_path, target)
+    except Exception as error:
+        temp_path.unlink(missing_ok=True)
+        raise DatabaseMigrationError(
+            f"Не удалось создать резервный снимок БД перед миграцией: {error}"
+        ) from error
+
+    try:
+        snapshots = sorted(
+            (p for p in migrations_dir.glob("requests_v*.db") if p.is_file()),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+        for stale in snapshots[max(1, int(keep)):]:
+            try:
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    return target
+
+
 def migrate_database(
     path: str | Path,
     *,
     target_schema: int = CURRENT_SCHEMA_VERSION,
     expected_invariants: dict[str, object] | None = None,
     allow_downgrade: bool = False,
+    backups_dir: str | Path | None = None,
 ) -> DatabaseValidationReport:
     database = Path(path)
     database.parent.mkdir(parents=True, exist_ok=True)
@@ -1171,6 +1290,22 @@ def migrate_database(
                 database,
                 target_schema=target_schema,
                 expected_invariants=downgrade_invariants,
+            )
+        if 0 < current_version < target_schema:
+            resolved_backups = (
+                Path(backups_dir)
+                if backups_dir is not None
+                else (
+                    database.parent.parent / "backups"
+                    if database.parent.name.lower() == "data"
+                    else database.parent / "backups"
+                )
+            )
+            _create_migration_snapshot(
+                database,
+                current_version=current_version,
+                target_version=target_schema,
+                backups_root=resolved_backups,
             )
 
     try:

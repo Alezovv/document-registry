@@ -324,9 +324,10 @@ class NormalizationMixin:
             if normalized:
                 found.append((match.start(), normalized))
 
+        months_pattern = "|".join(RUSSIAN_MONTHS.keys())
         word_pattern = re.compile(
-            r"\b(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля|августа|"
-            r"сентября|октября|ноября|декабря)\s+(\d{4})(?:\s*(?:[гГ]\.?|[гГ]ода))?(?!\w)",
+            rf"(?:(?<!\w)[«\"„“'‘]\s*(?=\d)|\b)(\d{{1,2}})(?:\s*[»\"“”'’]\s*|\s+)"
+            rf"({months_pattern})\s+(\d{{4}})(?:\s*(?:[гГ]\.?|[гГ]ода))?(?!\w)",
             flags=re.IGNORECASE,
         )
         from datetime import date
@@ -622,19 +623,111 @@ class NormalizationMixin:
         return val
 
     @staticmethod
-    def _prepare_ocr_text(text: str) -> str:
+    def _normalize_token_lookalikes(
+        token: str,
+        line_has_cyrillic: bool,
+        *,
+        line_has_latin_phrase: bool = False,
+    ) -> str:
+        low = token.lower()
+        if (
+            "@" in token
+            or "http://" in low
+            or "https://" in low
+            or "www." in low
+            or "e-mail" in low
+            or "email" in low
+        ):
+            return token
+        low_word = re.sub(r"^[^a-zа-яё0-9]+|[^a-zа-яё0-9]+$", "", low)
+        if low_word in {"ogrn", "inn"} or re.search(r"\b(?:ogrn|inn)\b", low):
+            return token
+
+        tok_cyr = sum(1 for ch in token if "а" <= ch.lower() <= "я" or ch.lower() == "ё")
+        tok_lat = sum(1 for ch in token if "a" <= ch.lower() <= "z")
+        if tok_lat == 0:
+            return token
+        if tok_cyr >= 1:
+            return token.translate(LATIN_LOOKALIKE_MAP)
+        # Pure Latin (plus digits/punctuation): leave intact whenever any ASCII letter
+        # is not a Cyrillic lookalike (e.g., "Boyr", "ortere", "OS", "8TS").
+        if any(
+            ch.isascii() and ch.isalpha() and ord(ch) not in LATIN_LOOKALIKE_MAP
+            for ch in token
+        ):
+            return token
+        if line_has_cyrillic and not line_has_latin_phrase:
+            return token.translate(LATIN_LOOKALIKE_MAP)
+        return token
+
+    @classmethod
+    def _prepare_ocr_text(cls, text: str) -> str:
         if not text:
             return ""
         text = unicodedata.normalize("NFKC", text)
-        text = text.translate(LATIN_LOOKALIKE_MAP)
+
+        normalized_lines: list[str] = []
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parts = re.split(r"(\s+)", stripped)
+            line_has_cyrillic = any("а" <= ch.lower() <= "я" or ch.lower() == "ё" for ch in stripped)
+
+            # Detect lines containing multi-token non-lookalike Latin phrases/stamps
+            # (e.g., "OS 3 20 Boyr ortere OK 8TS"), ignoring URLs, emails, OGRN/INN, and "No <digits>".
+            non_empty = [(idx, part) for idx, part in enumerate(parts) if part.strip()]
+            latin_non_lookalike_words = 0
+            for pos, (_idx, tok) in enumerate(non_empty):
+                low = tok.lower()
+                if (
+                    "@" in tok
+                    or "http://" in low
+                    or "https://" in low
+                    or "www." in low
+                    or "e-mail" in low
+                    or "email" in low
+                    or re.search(r"\b(?:ogrn|inn)\b", low)
+                ):
+                    continue
+                next_tok = non_empty[pos + 1][1] if pos + 1 < len(non_empty) else ""
+                if re.match(r"^N[oо]\d+$", tok) or (
+                    tok in {"No", "Nо"} and bool(re.match(r"^\d", next_tok))
+                ):
+                    continue
+                if any(
+                    ch.isascii() and ch.isalpha() and ord(ch) not in LATIN_LOOKALIKE_MAP
+                    for ch in tok
+                ):
+                    latin_non_lookalike_words += 1
+
+            line_has_latin_phrase = latin_non_lookalike_words >= 2
+            rebuilt = "".join(
+                part
+                if not part.strip()
+                else cls._normalize_token_lookalikes(
+                    part,
+                    line_has_cyrillic,
+                    line_has_latin_phrase=line_has_latin_phrase,
+                )
+                for part in parts
+            )
+            normalized_lines.append(rebuilt)
+
+        text = "\n".join(normalized_lines)
         # Repair Latin characters mistakenly embedded by OCR inside predominantly Cyrillic words
         mixed_map = {"i": "и", "n": "н", "u": "и", "t": "т", "d": "д", "m": "м", "r": "г"}
+
         def _repair_word(m: re.Match) -> str:
             word = m.group(0)
+            low = word.lower()
+            if "e-mail" in low or "email" in low or low in {"ogrn", "inn"}:
+                return word
             cyr_count = sum(1 for ch in word if ("а" <= ch.lower() <= "я" or ch.lower() == "ё"))
             if cyr_count >= 2:
                 return "".join(mixed_map.get(ch, ch) for ch in word)
             return word
+
         text = re.sub(r"\b[A-Za-zА-ЯЁа-яё0-9\.\-_]+\b", _repair_word, text)
         # NFKC expands the numero sign № to "No"; restore the familiar Russian
         # notation so department names such as "ОП №8" remain readable.

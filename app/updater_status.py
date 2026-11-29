@@ -31,13 +31,18 @@ class NativeUpdaterWindow:
     WIDTH = 590
     HEIGHT = 205
 
-    def __init__(self, version: str):
+    def __init__(self, version: str, *, allow_cancel: bool = False):
         self.version = str(version or "")
+        self.allow_cancel = bool(allow_cancel)
         self._queue: queue.Queue[tuple[str, str, int]] = queue.Queue()
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
+        self._cancelled = threading.Event()
         self._created = False
         self._error = ""
+
+    def is_cancelled(self) -> bool:
+        return self._cancelled.is_set()
 
     @property
     def active(self) -> bool:
@@ -57,6 +62,7 @@ class NativeUpdaterWindow:
             return self._created
 
         self._ready.clear()
+        self._cancelled.clear()
         self._created = False
         self._error = ""
         self._thread = threading.Thread(
@@ -73,8 +79,14 @@ class NativeUpdaterWindow:
             self._queue.put(("update", str(message), max(0, min(100, int(progress)))))
 
     def close(self, *, delay_seconds: float = 0.0) -> None:
+        thread = self._thread
+        if thread and thread.is_alive() and not self._ready.is_set() and thread is not threading.current_thread():
+            self._ready.wait(timeout=1.0)
         if self.active:
             self._queue.put(("close", "", int(max(0.0, delay_seconds) * 1000)))
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=max(0.0, float(delay_seconds)) + 1.5)
 
     @staticmethod
     def _last_win32_error(kernel32, action: str) -> OSError:
@@ -89,6 +101,9 @@ class NativeUpdaterWindow:
         hwnd = None
         created_ok = False
         user32 = None
+        class_registered = False
+        class_name = ""
+        hinstance = None
         try:
             from ctypes import wintypes
 
@@ -157,6 +172,8 @@ class NativeUpdaterWindow:
             user32.CreateWindowExW.restype = HWND
             user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
             user32.RegisterClassW.restype = ATOM
+            user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, HINSTANCE]
+            user32.UnregisterClassW.restype = wintypes.BOOL
             user32.ShowWindow.argtypes = [HWND, ctypes.c_int]
             user32.ShowWindow.restype = wintypes.BOOL
             user32.UpdateWindow.argtypes = [HWND]
@@ -214,9 +231,13 @@ class NativeUpdaterWindow:
 
             @WNDPROC
             def wndproc(window, msg, wparam, lparam):
-                # Once the old application exits, cancelling midway through file
-                # replacement would be unsafe.  Close therefore means minimise.
                 if msg == WM_CLOSE:
+                    if self.allow_cancel:
+                        self._cancelled.set()
+                        user32.DestroyWindow(window)
+                        return 0
+                    # Once the old application exits, cancelling midway through file
+                    # replacement would be unsafe.  Close therefore means minimise.
                     user32.ShowWindow(window, SW_MINIMIZE)
                     return 0
                 if msg == WM_DESTROY:
@@ -233,6 +254,7 @@ class NativeUpdaterWindow:
             wc.lpszClassName = class_name
             if not user32.RegisterClassW(ctypes.byref(wc)):
                 raise self._last_win32_error(kernel32, "RegisterClassW")
+            class_registered = True
 
             style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
             screen_width = max(self.WIDTH, user32.GetSystemMetrics(SM_CXSCREEN))
@@ -388,6 +410,11 @@ class NativeUpdaterWindow:
                 except Exception:
                     pass
         finally:
+            if class_registered and user32 is not None:
+                try:
+                    user32.UnregisterClassW(class_name, hinstance)
+                except Exception:
+                    pass
             if not self._ready.is_set():
                 self._ready.set()
             self._created = False
@@ -500,12 +527,16 @@ class ConsoleUpdaterWindow:
 class UpdaterDisplay:
     """Prefer the native GUI, but guarantee a visible console fallback."""
 
-    def __init__(self, version: str):
+    def __init__(self, version: str, *, allow_cancel: bool = False):
         self.version = str(version or "")
-        self.native = NativeUpdaterWindow(self.version)
+        self.allow_cancel = bool(allow_cancel)
+        self.native = NativeUpdaterWindow(self.version, allow_cancel=self.allow_cancel)
         self.console = ConsoleUpdaterWindow(self.version)
         self.mode = "none"
         self.error = ""
+
+    def is_cancelled(self) -> bool:
+        return self.native.is_cancelled()
 
     @property
     def active(self) -> bool:

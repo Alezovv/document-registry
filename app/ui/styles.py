@@ -24,19 +24,82 @@ SIDEBAR_HOVER = "#1E293B"
 SIDEBAR_ACTIVE = "#2563EB"
 CARD_COLOR = "#FFFFFF"
 BORDER_COLOR = "#E2E8F0"
+SUBTLE_BORDER_COLOR = "#CBD5E1"
+SURFACE_MUTED = "#F8FAFC"
+SURFACE_SUBTLE = "#F1F5F9"
 TEXT_COLOR = "#0F172A"
+TEXT_STRONG = "#334155"
 SECONDARY_TEXT = "#64748B"
 MUTED_TEXT = "#94A3B8"
 PRIMARY_COLOR = "#2563EB"
 PRIMARY_HOVER = "#1D4ED8"
+PRIMARY_SOFT_BG = "#EFF6FF"
+PRIMARY_SOFT_BORDER = "#BFDBFE"
 SUCCESS_COLOR = "#16A34A"
 SUCCESS_BG = "#DCFCE7"
+SUCCESS_TEXT = "#166534"
+SUCCESS_BORDER = "#BBF7D0"
 WARNING_COLOR = "#D97706"
 WARNING_BG = "#FEF3C7"
+WARNING_TEXT = "#B54708"
+WARNING_BORDER = "#FEDF89"
 INFO_COLOR = "#2563EB"
 INFO_BG = "#DBEAFE"
 DANGER_COLOR = "#DC2626"
 DANGER_BG = "#FEE2E2"
+DANGER_TEXT = "#B42318"
+DANGER_BORDER = "#FECACA"
+
+COLORS = {
+    "bg": BG_COLOR,
+    "sidebar": SIDEBAR_COLOR,
+    "sidebar_hover": SIDEBAR_HOVER,
+    "sidebar_active": SIDEBAR_ACTIVE,
+    "card": CARD_COLOR,
+    "border": BORDER_COLOR,
+    "border_strong": SUBTLE_BORDER_COLOR,
+    "surface_muted": SURFACE_MUTED,
+    "surface_subtle": SURFACE_SUBTLE,
+    "text": TEXT_COLOR,
+    "text_strong": TEXT_STRONG,
+    "text_secondary": SECONDARY_TEXT,
+    "text_muted": MUTED_TEXT,
+    "primary": PRIMARY_COLOR,
+    "primary_hover": PRIMARY_HOVER,
+    "primary_soft_bg": PRIMARY_SOFT_BG,
+    "primary_soft_border": PRIMARY_SOFT_BORDER,
+    "success": SUCCESS_COLOR,
+    "success_bg": SUCCESS_BG,
+    "success_text": SUCCESS_TEXT,
+    "success_border": SUCCESS_BORDER,
+    "warning": WARNING_COLOR,
+    "warning_bg": WARNING_BG,
+    "warning_text": WARNING_TEXT,
+    "warning_border": WARNING_BORDER,
+    "info": INFO_COLOR,
+    "info_bg": INFO_BG,
+    "danger": DANGER_COLOR,
+    "danger_bg": DANGER_BG,
+    "danger_text": DANGER_TEXT,
+    "danger_border": DANGER_BORDER,
+}
+
+TYPOGRAPHY = {
+    "page_title_px": 26,
+    "dialog_title_px": 24,
+    "section_title_px": 15,
+    "body_px": 13,
+    "secondary_px": 12,
+    "meta_px": 11,
+}
+
+PAGE_TITLE_STYLE = (
+    f"font-size:{TYPOGRAPHY['page_title_px']}px; font-weight:750; "
+    f"color:{COLORS['text']}; letter-spacing:-0.3px;"
+)
+PAGE_SUBTITLE_STYLE = (
+    f"color:{COLORS['text_secondary']}; font-size:{TYPOGRAPHY['body_px']}px; font-weight:500;"
+)
 
 APP_STYLE = f"""
 QMainWindow {{ background-color: {BG_COLOR}; }}

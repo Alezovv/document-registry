@@ -37,6 +37,8 @@ class RequestFormMixin:
             if hasattr(w, "setCursorPosition"):
                 w.setCursorPosition(0)
         self.request_subject.setPlainText(self.request.request_subject)
+        if hasattr(self, "_apply_subject_line_height"):
+            self._apply_subject_line_height(apply_all=True)
 
         index = self.status.findText(self.request.status)
         if index >= 0:
@@ -60,6 +62,29 @@ class RequestFormMixin:
         self._loaded = True
         self._is_dirty = False
 
+    def _set_field_warning_badge_visible(self, field, visible: bool) -> None:
+        badges = getattr(self, "_field_warning_badges", None)
+        if not isinstance(badges, dict) or field is None:
+            return
+        badge = badges.get(field)
+        if badge is not None:
+            badge.setVisible(bool(visible))
+
+    def _apply_field_warning(self, field) -> None:
+        if field is None or isinstance(field, QCheckBox):
+            return
+        self._set_field_warning_badge_visible(field, True)
+        if isinstance(field, SmartDateEdit):
+            if hasattr(field, "set_warning_highlight"):
+                field.set_warning_highlight(True)
+            elif hasattr(field, "editor"):
+                field.editor.setStyleSheet(
+                    "border: 1px solid #F79009; background-color: #FFFAEB; "
+                    "border-top-right-radius: 0; border-bottom-right-radius: 0;"
+                )
+            return
+        field.setStyleSheet("border: 1px solid #F79009; background-color: #FFFAEB;")
+
     def highlight_empty_fields(self):
         fields = [
             self.received_date,
@@ -77,15 +102,23 @@ class RequestFormMixin:
                 )
             )
             if not value:
-                field.setStyleSheet(
-                    "border: 1px solid #F79009; background-color: #FFFAEB;"
-                )
+                self._apply_field_warning(field)
 
     def _clear_field_warning(self, field):
         if field is None:
             return
 
-        if isinstance(field, (SmartDateEdit, QCheckBox)):
+        if isinstance(field, QCheckBox):
+            return
+
+        if isinstance(field, SmartDateEdit):
+            editor_text = field.editor.text().strip() if hasattr(field, "editor") else ""
+            if getattr(self, "_loaded", False) or not field.is_empty() or editor_text:
+                if hasattr(field, "set_warning_highlight"):
+                    field.set_warning_highlight(False)
+                elif hasattr(field, "editor"):
+                    field.editor.setStyleSheet("")
+                self._set_field_warning_badge_visible(field, False)
             return
 
         if isinstance(field, QTextEdit):
@@ -97,8 +130,9 @@ class RequestFormMixin:
         else:
             text = ""
 
-        if text or isinstance(field, (QComboBox, QDateEdit)):
+        if text or isinstance(field, (QComboBox, QDateEdit)) or getattr(self, "_loaded", False):
             field.setStyleSheet("")
+            self._set_field_warning_badge_visible(field, False)
 
     def validate_current_data(self) -> bool:
         """Validate form values without closing the dialog."""
@@ -177,6 +211,25 @@ class RequestFormMixin:
             if not source.exists() or not source.is_file():
                 raise FileNotFoundError(source)
 
+            is_initial_import = (
+                hasattr(self, "_is_existing_saved_request")
+                and not self._is_existing_saved_request()
+            )
+            if is_initial_import and bool(getattr(self, "parser_diagnostics", None)):
+                answer = QMessageBox.question(
+                    self,
+                    "Заменить PDF",
+                    "Заменить прикреплённый PDF другим файлом? Распознанный текст и подсветка от исходного документа будут очищены, а поля формы не будут распознаны заново.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                self.parser_diagnostics = {}
+                self._highlight_field = None
+                self._pending_highlight_page = None
+                self._pending_highlight_norm_pos = None
+
             # Do not copy here. The file is persisted only after the user
             # confirms the dialog and RequestService commits the request.
             self.selected_pdf = str(source.resolve())
@@ -192,7 +245,7 @@ class RequestFormMixin:
             self.detach_pdf_requested = False
             self._update_pdf_actions_state()
             self._is_dirty = True
-            self.open_pdf()
+            self.toggle_pdf_viewer(True, source)
         except OSError as error:
             QMessageBox.critical(
                 self, "Ошибка", f"Не удалось открыть PDF:\n\n{error}"
@@ -243,7 +296,7 @@ class RequestFormMixin:
 
     def closeEvent(self, event):
         if getattr(self, "_force_closing", False) or self._confirm_discard():
-            event.accept()
+            super().closeEvent(event)
         else:
             event.ignore()
 

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from collections import Counter
 
-from PySide6.QtCore import QDate, QEvent, QSignalBlocker, QTimer, Qt, Signal
+from PySide6.QtCore import QDate, QEvent, QSignalBlocker, QSize, QTimer, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QFrame,
     QHeaderView,
     QHBoxLayout,
@@ -25,7 +26,11 @@ from app.ui.date_controls import NoWheelComboBox, SmartDateEdit
 from app.resource_profile import resource_profile_from_environment
 from app.ui.delegates import StatusDelegate
 from app.ui.styles import (
+    COLORS,
+    DANGER_COLOR,
     INFO_COLOR,
+    PAGE_SUBTITLE_STYLE,
+    PAGE_TITLE_STYLE,
     PRIMARY_COLOR,
     PRIMARY_HOVER,
     SEARCH_FIELDS,
@@ -34,6 +39,7 @@ from app.ui.styles import (
     TEXT_COLOR,
     WARNING_COLOR,
 )
+from app.ui.svg_icons import svg_icon
 from app.ui.widgets import create_card, create_stat_card
 
 
@@ -42,6 +48,7 @@ REGISTRY_MIN_DATE = (1950, 1, 1)
 
 class RegistryPage(QWidget):
     create_requested = Signal()
+    watch_import_requested = Signal()
     edit_requested = Signal()
     export_requested = Signal(object)
     bulk_action_requested = Signal(str, object)
@@ -65,6 +72,8 @@ class RegistryPage(QWidget):
         self._duplicate_map_cache: dict[int, dict] | None = None
         self._registry_counts_cache: dict[str, int] | None = None
         self._registry_counts_cache_day = ""
+        self._user_resized_columns = False
+        self._programmatic_column_resize = False
 
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
@@ -90,13 +99,9 @@ class RegistryPage(QWidget):
         title_layout = QVBoxLayout()
         title_layout.setSpacing(2)
         title = QLabel("Реестр запросов")
-        title.setStyleSheet(
-            "font-size: 22px; font-weight: 750; color: #0F172A; letter-spacing: -0.3px;"
-        )
+        title.setStyleSheet(PAGE_TITLE_STYLE)
         description = QLabel("Управление входящими запросами")
-        description.setStyleSheet(
-            "color: #64748B; font-size: 12px; font-weight: 500;"
-        )
+        description.setStyleSheet(PAGE_SUBTITLE_STYLE)
         title_layout.addWidget(title)
         title_layout.addWidget(description)
 
@@ -108,6 +113,16 @@ class RegistryPage(QWidget):
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
         )
         header.addWidget(title_container, 1)
+
+        self.watch_folder_button = QPushButton("Из папки")
+        self.watch_folder_button.setObjectName("watchFolderButton")
+        self.watch_folder_button.setMinimumWidth(118)
+        self.watch_folder_button.setMinimumHeight(38)
+        self.watch_folder_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.watch_folder_button.clicked.connect(self.watch_import_requested.emit)
+        self.watch_folder_button.setVisible(False)
+        self._apply_watch_folder_button_style(0)
+        header.addWidget(self.watch_folder_button)
 
         add_button = QPushButton("+  Новый запрос")
         add_button.setMinimumWidth(145)
@@ -148,6 +163,53 @@ class RegistryPage(QWidget):
 
         return header
 
+    def set_watch_folder_state(self, count: int, configured: bool) -> None:
+        if not configured:
+            self.watch_folder_button.setVisible(False)
+            return
+        n = max(0, int(count or 0))
+        self.watch_folder_button.setVisible(True)
+        self.watch_folder_button.setEnabled(n > 0)
+        if n > 0:
+            self.watch_folder_button.setText(f"Из папки ({n})")
+            self.watch_folder_button.setToolTip(
+                f"Импортировать новые PDF из папки сканера ({n})"
+            )
+        else:
+            self.watch_folder_button.setText("Из папки")
+            self.watch_folder_button.setToolTip("Новых PDF в папке сканера нет")
+        self._apply_watch_folder_button_style(n)
+
+    def _apply_watch_folder_button_style(self, count: int) -> None:
+        self.watch_folder_button.setProperty("hasPending", count > 0)
+        self.watch_folder_button.setCursor(
+            Qt.CursorShape.PointingHandCursor if count > 0 else Qt.CursorShape.ArrowCursor
+        )
+        if count > 0:
+            self.watch_folder_button.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: #DBEAFE; color: #1E40AF; border: 1px solid #60A5FA;
+                    border-radius: 9px; padding: 8px 14px; font-size: 13px; font-weight: 700;
+                }
+                QPushButton:hover {
+                    background-color: #BFDBFE; border-color: #3B82F6; color: #1E3A8A;
+                }
+                QPushButton:pressed {
+                    background-color: #93C5FD; border-color: #2563EB;
+                }
+                """
+            )
+        else:
+            self.watch_folder_button.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: #F8FAFC; color: #94A3B8; border: 1px solid #E2E8F0;
+                    border-radius: 9px; padding: 8px 14px; font-size: 13px; font-weight: 600;
+                }
+                """
+            )
+
     def _build_statistics(self):
         stats = QHBoxLayout()
         stats.setSpacing(10)
@@ -156,7 +218,7 @@ class RegistryPage(QWidget):
         self.new_card, self.new_value = create_stat_card("Новые", 0, INFO_COLOR)
         self.progress_card, self.progress_value = create_stat_card("В работе", 0, WARNING_COLOR)
         self.done_card, self.done_value = create_stat_card("Исполнено", 0, SUCCESS_COLOR)
-        self.overdue_card, self.overdue_value = create_stat_card("Просрочено", 0, "#D92D20")
+        self.overdue_card, self.overdue_value = create_stat_card("Просрочено", 0, DANGER_COLOR)
 
         for card, status in (
             (self.total_card, None),
@@ -173,109 +235,75 @@ class RegistryPage(QWidget):
 
     def _build_search_card(self):
         card = create_card()
-        layout = QVBoxLayout(card)
+        outer_layout = QVBoxLayout(card)
+        outer_layout.setContentsMargins(0, 0, 0, 0)
+        outer_layout.setSpacing(0)
+
+        inner_widget = QWidget(card)
+        layout = QVBoxLayout(inner_widget)
         layout.setContentsMargins(16, 10, 16, 10)
         layout.setSpacing(8)
-
-        header = QHBoxLayout()
-        title = QLabel("Поиск и фильтрация")
-        title.setStyleSheet("font-size: 13px; font-weight: 700; color: #0F172A;")
-        self.search_count_label = QLabel("Найдено: 0")
-        self.search_count_label.setStyleSheet(
-            "color: #64748B; font-size: 12px; font-weight: 600;"
-        )
-        header.addWidget(title)
-        header.addStretch()
-        header.addWidget(self.search_count_label)
-        layout.addLayout(header)
 
         search_row = QHBoxLayout()
         search_row.setSpacing(10)
         self.search_field = NoWheelComboBox()
         self.search_field.addItem("Все поля")
         self.search_field.addItems(SEARCH_FIELDS)
-        self.search_field.setFixedWidth(160)
+        self.search_field.setFixedWidth(155)
         self.search_field.setFixedHeight(34)
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Введите значение...")
         self.search_input.setClearButtonEnabled(True)
         self.search_input.setFixedHeight(34)
+
+        self.filters_toggle_button = QPushButton("Фильтры")
+        self.filters_toggle_button.setObjectName("filtersToggleButton")
+        self.filters_toggle_button.setCheckable(True)
+        self.filters_toggle_button.setChecked(False)
+        self.filters_toggle_button.setIcon(svg_icon("filter", COLORS["text_strong"], 14))
+        self.filters_toggle_button.setIconSize(QSize(14, 14))
+        self.filters_toggle_button.setFixedHeight(34)
+        self.filters_toggle_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.filters_toggle_button.setProperty("hasActiveFilters", False)
+        self.filters_toggle_button.setStyleSheet(
+            f"""
+            QPushButton#filtersToggleButton {{
+                background-color: {COLORS["surface_muted"]};
+                color: {COLORS["text_strong"]};
+                border: 1px solid {COLORS["border"]};
+                border-radius: 8px;
+                padding: 0 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }}
+            QPushButton#filtersToggleButton:hover {{
+                background-color: {COLORS["surface_subtle"]};
+                border-color: {COLORS["border_strong"]};
+            }}
+            QPushButton#filtersToggleButton[hasActiveFilters="true"],
+            QPushButton#filtersToggleButton:checked {{
+                background-color: {COLORS["primary_soft_bg"]};
+                color: {COLORS["primary_hover"]};
+                border-color: {COLORS["primary_soft_border"]};
+            }}
+            """
+        )
+
+        self.search_count_label = QLabel("Найдено: 0")
+        self.search_count_label.setStyleSheet(
+            f"color: {COLORS['text_secondary']}; font-size: 12px; font-weight: 600; padding-left: 4px;"
+        )
+
         search_row.addWidget(self.search_field)
         search_row.addWidget(self.search_input, 1)
+        search_row.addWidget(self.filters_toggle_button)
+        search_row.addWidget(self.search_count_label)
         layout.addLayout(search_row)
-
-        filter_row = QHBoxLayout()
-        filter_row.setSpacing(10)
-        status_label = QLabel("Статус:")
-        status_label.setStyleSheet("color: #475467; font-size: 12px; font-weight: 500;")
-        self.status_filter = NoWheelComboBox()
-        self.status_filter.addItem("Все статусы")
-        self.status_filter.addItems(["Активные"] + STATUSES + ["Просрочен", "Дубликат"])
-        self.status_filter.setFixedHeight(32)
-        self.status_filter.setMinimumWidth(140)
-        filter_row.addWidget(status_label)
-        filter_row.addWidget(self.status_filter)
-
-        separator = QFrame()
-        separator.setFrameShape(QFrame.Shape.VLine)
-        separator.setStyleSheet("color: #EAECF0;")
-        filter_row.addWidget(separator)
-
-        date_label = QLabel("Период:")
-        date_label.setStyleSheet("color: #475467; font-size: 12px; font-weight: 500;")
-        filter_row.addWidget(date_label)
-        self.date_from_filter = SmartDateEdit(
-            optional=True, empty_text="С даты", minimum_date=QDate(*REGISTRY_MIN_DATE)
-        )
-        self.date_from_filter.setFixedHeight(32)
-        self.date_from_filter.setMinimumWidth(132)
-        filter_row.addWidget(self.date_from_filter)
-        arrow = QLabel("→")
-        arrow.setStyleSheet("color: #98A2B3;")
-        filter_row.addWidget(arrow)
-        self.date_to_filter = SmartDateEdit(
-            optional=True, empty_text="По дату", minimum_date=QDate(*REGISTRY_MIN_DATE)
-        )
-        self.date_to_filter.setFixedHeight(32)
-        self.date_to_filter.setMinimumWidth(132)
-        filter_row.addWidget(self.date_to_filter)
-
-        deadline_label = QLabel("Срок:")
-        deadline_label.setStyleSheet("color: #475467; font-size: 12px; font-weight: 500;")
-        self.deadline_filter = NoWheelComboBox()
-        self.deadline_filter.addItems(
-            ["Любой", "Сегодня", "Ближайшие 7 дней", "Без срока", "Просрочен"]
-        )
-        self.deadline_filter.setFixedHeight(32)
-        self.deadline_filter.setMinimumWidth(135)
-        filter_row.addWidget(deadline_label)
-        filter_row.addWidget(self.deadline_filter)
-        filter_row.addStretch()
-
-        self.clear_search_button = QPushButton("Сбросить")
-        self.clear_search_button.setFixedHeight(32)
-        self.clear_search_button.setStyleSheet(
-            """
-            QPushButton {
-                background-color: #F8FAFC; color: #475569; border:1px solid #E2E8F0; border-radius: 8px;
-                padding: 0 16px; font-weight: 600;
-            }
-            QPushButton:hover { background-color: #F1F5F9; border-color:#CBD5E1; }
-            """
-        )
-        filter_row.addWidget(self.clear_search_button)
-        layout.addLayout(filter_row)
-
-        # Поля «Стороны» и «Адресат» скрыты из интерфейса, чтобы освободить место для таблицы запросов
-        self.sender_filter = QLineEdit(card)
-        self.sender_filter.hide()
-        self.recipient_filter = QLineEdit(card)
-        self.recipient_filter.hide()
 
         quick_row = QHBoxLayout()
         quick_row.setSpacing(6)
         quick_label = QLabel("Быстрый период:")
-        quick_label.setStyleSheet("color:#667085; font-size:11px; font-weight:600;")
+        quick_label.setStyleSheet(f"color:{COLORS['text_secondary']}; font-size:11px; font-weight:600;")
         quick_row.addWidget(quick_label)
         for text, mode in (
             ("Сегодня", "today"),
@@ -287,15 +315,88 @@ class RegistryPage(QWidget):
             button = QPushButton(text)
             button.setFixedHeight(26)
             button.setStyleSheet(
-                "QPushButton { background:#FFFFFF; color:#475569; border:1px solid #E2E8F0; "
+                f"QPushButton {{ background:{COLORS['card']}; color:{COLORS['text_strong']}; border:1px solid {COLORS['border']}; "
                 "border-radius:6px; padding:2px 8px; font-size:11px; font-weight:600; } "
-                "QPushButton:hover { background:#EFF6FF; color:#1D4ED8; border-color:#BFDBFE; }"
+                f"QPushButton:hover {{ background:{COLORS['primary_soft_bg']}; color:{COLORS['primary_hover']}; border-color:{COLORS['primary_soft_border']}; }}"
             )
             button.clicked.connect(lambda _checked=False, preset=mode: self._set_quick_period(preset))
             quick_row.addWidget(button)
         quick_row.addStretch()
         layout.addLayout(quick_row)
 
+        self.advanced_filters_panel = QWidget(card)
+        self.advanced_filters_panel.setObjectName("advancedFiltersPanel")
+        filter_row = QHBoxLayout(self.advanced_filters_panel)
+        filter_row.setContentsMargins(0, 2, 0, 0)
+        filter_row.setSpacing(10)
+        status_label = QLabel("Статус:")
+        status_label.setStyleSheet(f"color: {COLORS['text_strong']}; font-size: 12px; font-weight: 500;")
+        self.status_filter = NoWheelComboBox()
+        self.status_filter.addItem("Все статусы")
+        self.status_filter.addItems(["Активные"] + STATUSES + ["Просрочен", "Дубликат"])
+        self.status_filter.setFixedHeight(32)
+        self.status_filter.setMinimumWidth(132)
+        filter_row.addWidget(status_label)
+        filter_row.addWidget(self.status_filter)
+
+        separator = QFrame()
+        separator.setFrameShape(QFrame.Shape.VLine)
+        separator.setStyleSheet(f"color: {COLORS['border']};")
+        filter_row.addWidget(separator)
+
+        date_label = QLabel("Период:")
+        date_label.setStyleSheet(f"color: {COLORS['text_strong']}; font-size: 12px; font-weight: 500;")
+        filter_row.addWidget(date_label)
+        self.date_from_filter = SmartDateEdit(
+            optional=True, empty_text="С даты", minimum_date=QDate(*REGISTRY_MIN_DATE)
+        )
+        self.date_from_filter.setFixedHeight(32)
+        self.date_from_filter.setMinimumWidth(124)
+        filter_row.addWidget(self.date_from_filter)
+        arrow = QLabel("→")
+        arrow.setStyleSheet(f"color: {COLORS['text_muted']};")
+        filter_row.addWidget(arrow)
+        self.date_to_filter = SmartDateEdit(
+            optional=True, empty_text="По дату", minimum_date=QDate(*REGISTRY_MIN_DATE)
+        )
+        self.date_to_filter.setFixedHeight(32)
+        self.date_to_filter.setMinimumWidth(124)
+        filter_row.addWidget(self.date_to_filter)
+
+        deadline_label = QLabel("Срок:")
+        deadline_label.setStyleSheet(f"color: {COLORS['text_strong']}; font-size: 12px; font-weight: 500;")
+        self.deadline_filter = NoWheelComboBox()
+        self.deadline_filter.addItems(
+            ["Любой", "Сегодня", "Ближайшие 7 дней", "Без срока", "Просрочен"]
+        )
+        self.deadline_filter.setFixedHeight(32)
+        self.deadline_filter.setMinimumWidth(130)
+        filter_row.addWidget(deadline_label)
+        filter_row.addWidget(self.deadline_filter)
+        filter_row.addStretch()
+
+        self.clear_search_button = QPushButton("Сбросить")
+        self.clear_search_button.setFixedHeight(32)
+        self.clear_search_button.setStyleSheet(
+            f"""
+            QPushButton {{
+                background-color: {COLORS['surface_muted']}; color: {COLORS['text_strong']}; border:1px solid {COLORS['border']}; border-radius: 8px;
+                padding: 0 14px; font-weight: 600;
+            }}
+            QPushButton:hover {{ background-color: {COLORS['surface_subtle']}; border-color:{COLORS['border_strong']}; }}
+            """
+        )
+        filter_row.addWidget(self.clear_search_button)
+        self.advanced_filters_panel.setVisible(False)
+        layout.addWidget(self.advanced_filters_panel)
+
+        # Поля «Стороны» и «Адресат» скрыты из интерфейса, чтобы освободить место для таблицы запросов
+        self.sender_filter = QLineEdit(card)
+        self.sender_filter.hide()
+        self.recipient_filter = QLineEdit(card)
+        self.recipient_filter.hide()
+
+        self.filters_toggle_button.toggled.connect(self.advanced_filters_panel.setVisible)
         self.search_input.textChanged.connect(self.search_timer.start)
         self.sender_filter.textChanged.connect(self.search_timer.start)
         self.recipient_filter.textChanged.connect(self.search_timer.start)
@@ -307,6 +408,12 @@ class RegistryPage(QWidget):
         self.deadline_filter.currentIndexChanged.connect(self.apply_filters)
         self.deadline_filter.currentIndexChanged.connect(self.update_stat_card_selection)
         self.clear_search_button.clicked.connect(self.clear_search)
+        self._sync_advanced_filters_indicator()
+
+        outer_layout.addWidget(inner_widget)
+        self.bulk_bar = self._build_bulk_bar(card)
+        self.bulk_bar.hide()
+        outer_layout.addWidget(self.bulk_bar)
 
         return card
 
@@ -318,10 +425,6 @@ class RegistryPage(QWidget):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-
-        self.bulk_bar = self._build_bulk_bar(card)
-        self.bulk_bar.hide()
-        layout.addWidget(self.bulk_bar)
 
         self.table = QTableWidget()
         self.table.setColumnCount(9)
@@ -335,6 +438,8 @@ class RegistryPage(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(48)
         self.table.setStyleSheet(
@@ -364,15 +469,17 @@ class RegistryPage(QWidget):
 
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setStretchLastSection(True)
+        header.setStretchLastSection(False)
         header.setSectionsClickable(True)
         header.sectionClicked.connect(self.sort_table)
-        for column, width in ((0, 38), (1, 60), (2, 110), (3, 110), (4, 240), (5, 170), (6, 260), (7, 120), (8, 140)):
-            self.table.setColumnWidth(column, width)
+        header.sectionResized.connect(self._on_header_section_resized)
+        self._apply_responsive_column_widths()
 
         self.table.cellClicked.connect(self.handle_pin_click)
         self.table.cellDoubleClicked.connect(self._handle_table_double_click)
         self.table.itemSelectionChanged.connect(self._update_bulk_bar)
+        if self.table.viewport() is not None:
+            self.table.viewport().installEventFilter(self)
         layout.addWidget(self.table)
 
         self.empty_label = QLabel(
@@ -410,32 +517,35 @@ class RegistryPage(QWidget):
     def _build_bulk_bar(self, parent):
         bar = QFrame(parent)
         bar.setObjectName("bulkActionBar")
-        bar.setMinimumHeight(54)
+        bar.setMinimumHeight(46)
         bar.setStyleSheet(
-            "QFrame#bulkActionBar { background:#F5F8FF; border:none; border-bottom:1px solid #DDE7F8; }"
+            "QFrame#bulkActionBar { "
+            "background: #EFF6FF; border: none; border-top: 1px solid #DDE7F8; "
+            "border-top-left-radius: 0px; border-top-right-radius: 0px; "
+            "border-bottom-left-radius: 13px; border-bottom-right-radius: 13px; }"
         )
         row = QHBoxLayout(bar)
-        row.setContentsMargins(12, 9, 12, 9)
-        row.setSpacing(9)
+        row.setContentsMargins(16, 7, 16, 7)
+        row.setSpacing(8)
         row.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         self.bulk_count_label = QLabel("Выбрано: 0")
-        self.bulk_count_label.setFixedHeight(34)
+        self.bulk_count_label.setFixedHeight(32)
         self.bulk_count_label.setMinimumWidth(92)
         self.bulk_count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.bulk_count_label.setStyleSheet(
             "QLabel { background:#E7F0FF; color:#1849A9; border:1px solid #C9DBFF; "
-            "border-radius:9px; padding:0 12px; font-size:12px; font-weight:700; }"
+            "border-radius:8px; padding:0 12px; font-size:12px; font-weight:700; }"
         )
         row.addWidget(self.bulk_count_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
         def menu_button(text, actions):
             button = QPushButton(text)
-            button.setFixedHeight(34)
+            button.setFixedHeight(32)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.setStyleSheet(
                 "QPushButton { background:#FFFFFF; color:#344054; border:1px solid #C7D7F4; "
-                "border-radius:9px; padding:0 13px; font-size:12px; font-weight:600; } "
+                "border-radius:8px; padding:0 12px; font-size:12px; font-weight:600; } "
                 "QPushButton:hover { background:#EEF4FF; border-color:#84ADFF; color:#1849A9; } "
                 "QPushButton:pressed { background:#E3ECFF; } "
                 "QPushButton::menu-indicator { width:0px; }"
@@ -473,11 +583,11 @@ class RegistryPage(QWidget):
         ]))
 
         export_button = QPushButton("Экспорт выбранных")
-        export_button.setFixedHeight(34)
+        export_button.setFixedHeight(32)
         export_button.setCursor(Qt.CursorShape.PointingHandCursor)
         export_button.setStyleSheet(
             "QPushButton { background:#FFFFFF; color:#175CD3; border:1px solid #B2CCFF; "
-            "border-radius:9px; padding:0 13px; font-size:12px; font-weight:650; } "
+            "border-radius:8px; padding:0 12px; font-size:12px; font-weight:650; } "
             "QPushButton:hover { background:#EFF6FF; border-color:#84ADFF; } "
             "QPushButton:pressed { background:#E3ECFF; }"
         )
@@ -486,11 +596,11 @@ class RegistryPage(QWidget):
 
         row.addStretch()
         delete_button = QPushButton("Удалить выбранные")
-        delete_button.setFixedHeight(34)
+        delete_button.setFixedHeight(32)
         delete_button.setCursor(Qt.CursorShape.PointingHandCursor)
         delete_button.setStyleSheet(
             "QPushButton { background:#FFF7F6; color:#B42318; border:1px solid #FECDCA; "
-            "border-radius:9px; padding:0 13px; font-size:12px; font-weight:700; } "
+            "border-radius:8px; padding:0 12px; font-size:12px; font-weight:700; } "
             "QPushButton:hover { background:#FEE4E2; border-color:#FDA29B; } "
             "QPushButton:pressed { background:#FECDCA; }"
         )
@@ -511,6 +621,14 @@ class RegistryPage(QWidget):
         self.bulk_bar.setVisible(count > 0)
 
     def eventFilter(self, source, event):
+        if (
+            hasattr(self, "table")
+            and source is self.table.viewport()
+            and event.type() == QEvent.Type.Resize
+            and not self._user_resized_columns
+        ):
+            self._apply_responsive_column_widths()
+            return False
         if (
             event.type() == QEvent.Type.MouseButtonPress
             and event.button() == Qt.MouseButton.LeftButton
@@ -729,26 +847,98 @@ class RegistryPage(QWidget):
                     self.table.setItem(row_index, column, item)
 
                 row_background = None
+                overdue_due_bg = None
                 if request.is_overdue():
-                    row_background = QColor("#FFF1F0")
+                    row_background = QColor("#FFFBFB")
+                    overdue_due_bg = QColor("#FEF2F2")
                     due_item = self.table.item(row_index, 3)
                     if due_item is not None:
-                        due_item.setForeground(QBrush(QColor("#D92D20")))
+                        due_item.setForeground(QBrush(QColor(DANGER_COLOR)))
                         font = due_item.font()
                         font.setBold(True)
                         due_item.setFont(font)
                 elif request.is_pinned:
-                    row_background = QColor("#FFF9E6")
+                    row_background = QColor("#FFFBEB")
                 if row_background is not None:
                     for column in range(self.table.columnCount()):
                         item = self.table.item(row_index, column)
                         if item is not None:
-                            item.setBackground(row_background)
+                            item.setBackground(
+                                overdue_due_bg if (column == 3 and overdue_due_bg is not None) else row_background
+                            )
                 self.table.setRowHeight(row_index, 66 if snippet else 48)
         finally:
             self.table.setUpdatesEnabled(True)
 
+    def _on_header_section_resized(self, *_args):
+        if (
+            not self._programmatic_column_resize
+            and self.isVisible()
+            and bool(QApplication.mouseButtons() & Qt.MouseButton.LeftButton)
+        ):
+            self._user_resized_columns = True
+
+    def _apply_responsive_column_widths(self) -> None:
+        if not hasattr(self, "table"):
+            return
+        viewport_w = self.table.viewport().width() if self.table.viewport() is not None else 0
+        status_w = 175 if viewport_w >= 1100 else 135
+        fixed_w = 34 + 98 + 98 + status_w
+        flex = max(420, viewport_w - fixed_w)
+        w4 = max(135, int(round(flex * 0.27)))
+        w5 = max(115, int(round(flex * 0.19)))
+        w7 = max(115, int(round(flex * 0.15)))
+        w6 = max(165, flex - w4 - w5 - w7)
+        widths = {
+            0: 34,
+            1: 60,
+            2: 98,
+            3: 98,
+            4: w4,
+            5: w5,
+            6: w6,
+            7: w7,
+            8: status_w,
+        }
+        self._programmatic_column_resize = True
+        try:
+            for column, width in widths.items():
+                self.table.setColumnWidth(column, width)
+        finally:
+            self._programmatic_column_resize = False
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._user_resized_columns:
+            self._apply_responsive_column_widths()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if not self._user_resized_columns:
+            self._apply_responsive_column_widths()
+
+    def _sync_advanced_filters_indicator(self) -> None:
+        if not hasattr(self, "filters_toggle_button"):
+            return
+        active_count = 0
+        if self.status_filter.currentIndex() > 0:
+            active_count += 1
+        if not self.date_from_filter.is_empty():
+            active_count += 1
+        if not self.date_to_filter.is_empty():
+            active_count += 1
+        if self.deadline_filter.currentIndex() > 0:
+            active_count += 1
+        self.filters_toggle_button.setText(
+            f"Фильтры ({active_count})" if active_count > 0 else "Фильтры"
+        )
+        self.filters_toggle_button.setProperty("hasActiveFilters", active_count > 0)
+        self.filters_toggle_button.style().unpolish(self.filters_toggle_button)
+        self.filters_toggle_button.style().polish(self.filters_toggle_button)
+        self.filters_toggle_button.update()
+
     def apply_filters(self, *_args):
+        self._sync_advanced_filters_indicator()
         if self._manual_requests_mode:
             self._apply_filters_in_memory()
             return

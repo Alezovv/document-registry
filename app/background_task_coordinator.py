@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 import threading
 import time
@@ -31,14 +32,25 @@ class BackgroundTaskCoordinator:
         with self._lock:
             self._active.discard(name)
 
-    def wait_start(self, name: str, *, timeout: float = 30.0, poll: float = 0.2) -> bool:
+    def wait_start(
+        self,
+        name: str,
+        *,
+        timeout: float = 30.0,
+        poll: float = 0.2,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
         while True:
+            if should_cancel is not None and should_cancel():
+                return False
             if self.try_start(name):
                 return True
             if time.monotonic() >= deadline:
                 return False
             time.sleep(max(0.05, float(poll)))
+            if should_cancel is not None and should_cancel():
+                return False
 
     @contextmanager
     def task(self, name: str):

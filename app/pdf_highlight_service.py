@@ -7,6 +7,8 @@ import shutil
 import tempfile
 from typing import Any
 
+from app.pymupdf_guard import open_pymupdf_document, pymupdf_call
+
 
 class PdfHighlightPreview:
     """Build a temporary PDF copy with parser source regions highlighted."""
@@ -51,8 +53,7 @@ class PdfHighlightPreview:
         if target.is_file():
             return target
 
-        document = pymupdf.open(str(source))
-        try:
+        with open_pymupdf_document(source) as document, pymupdf_call():
             target_fields = [active_field] if active_field else list((field_regions or {}).keys())
             for field_name in target_fields:
                 items = (field_regions or {}).get(field_name) or []
@@ -95,7 +96,6 @@ class PdfHighlightPreview:
                         )
                     except (TypeError, ValueError):
                         continue
+            page = None
             document.save(str(target), garbage=0, deflate=False)
-        finally:
-            document.close()
         return target if target.is_file() else None

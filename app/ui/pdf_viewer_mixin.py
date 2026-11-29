@@ -3,6 +3,7 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QPointF, QUrl, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QFontMetrics
 from PySide6.QtPdfWidgets import QPdfView
+from PySide6.QtWidgets import QMessageBox
 
 
 class PdfViewerMixin:
@@ -225,19 +226,38 @@ class PdfViewerMixin:
             if not self.pdf_container.isVisible():
                 self.pdf_container.show()
                 self._center_on_screen(
-                    self.width() + 540, max(760, self.height()))
+                    self.width() + 440, max(720, self.height()))
+                splitter = getattr(self, "content_splitter", None)
+                if splitter is not None:
+                    left_w = max(450, self.width() // 2)
+                    right_w = max(350, self.width() - left_w)
+                    splitter.setSizes([left_w, right_w])
 
             self.btn_view.setText("Скрыть PDF")
         else:
             if self.pdf_container.isVisible():
                 self.pdf_container.hide()
                 self._center_on_screen(
-                    max(680, self.width() - 540), self.height())
+                    max(600, self.width() - 440), self.height())
 
             self.btn_view.setText("Открыть")
             self.current_pdf_path = None
 
     def open_external_pdf(self):
-        if self.current_pdf_path and self.current_pdf_path.exists():
-            QDesktopServices.openUrl(
-                QUrl.fromLocalFile(str(self.current_pdf_path)))
+        target = getattr(self, "current_pdf_path", None)
+        if not target:
+            return
+        path = Path(target)
+        if (
+            not path.exists()
+            or path.is_symlink()
+            or not path.is_file()
+            or path.suffix.lower() != ".pdf"
+        ):
+            QMessageBox.warning(
+                self,
+                "Ошибка",
+                f"Можно открывать только существующие PDF-файлы:\n{path}",
+            )
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 from pathlib import Path
 import shutil
 import sqlite3
@@ -244,6 +245,14 @@ class LegacyImportService:
         if should_cancel is not None and should_cancel():
             raise LegacyImportError("Перенос старой базы отменён до замены текущих данных.")
 
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def _build_current_database(
         self,
         source_db: Path,
@@ -269,6 +278,7 @@ class LegacyImportService:
         missing = 0
         imported = 0
         reserved: set[str] = set()
+        copied_checks: list[tuple[int, Path]] = []
         try:
             old_columns_tuple = self._columns(source_conn, "requests")
             old_columns = set(old_columns_tuple)
@@ -279,8 +289,9 @@ class LegacyImportService:
                     id, received_date, due_date, completed_date,
                     from_department, from_position, from_person, to_person,
                     request_subject, note, status, source_document,
+                    source_sha256, source_size_bytes,
                     created_at, updated_at, is_pinned
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                           COALESCE(?, CURRENT_TIMESTAMP),
                           COALESCE(?, CURRENT_TIMESTAMP), ?)
             """
@@ -288,6 +299,9 @@ class LegacyImportService:
                 self._check_cancelled(should_cancel)
                 source_document = str(self._value(row, old_columns, "source_document", "") or "").strip()
                 migrated_document = source_document
+                source_sha256 = ""
+                source_size_bytes = 0
+                copied_file: Path | None = None
                 if source_document:
                     source_path = self._resolve_legacy_document(
                         source_document,
@@ -296,9 +310,14 @@ class LegacyImportService:
                     )
                     if source_path is not None:
                         target_name = self._unique_name(staged_docs, source_path.name, reserved)
-                        shutil.copy2(source_path, staged_docs / target_name)
-                        # Store the final path, not the temporary staging path.
-                        migrated_document = str((self.documents.documents_dir / target_name).resolve(strict=False))
+                        copied_file = staged_docs / target_name
+                        shutil.copy2(source_path, copied_file)
+                        source_sha256 = self._sha256_file(copied_file)
+                        source_size_bytes = copied_file.stat().st_size
+                        # Store the final runtime-encoded reference, not the temporary staging path.
+                        migrated_document = self.database.encode_source_document(
+                            self.documents.documents_dir / target_name
+                        )
                         copied += 1
                     else:
                         # Preserve the old reference rather than silently losing it.
@@ -309,7 +328,7 @@ class LegacyImportService:
                 status = str(self._value(row, old_columns, "status", "Новый") or "Новый")
                 created_at = self._value(row, old_columns, "created_at", None)
                 updated_at = self._value(row, old_columns, "updated_at", None)
-                target_conn.execute(
+                cursor = target_conn.execute(
                     insert_sql,
                     (
                         request_id,
@@ -324,23 +343,44 @@ class LegacyImportService:
                         str(self._value(row, old_columns, "note", "") or ""),
                         status,
                         migrated_document,
+                        source_sha256,
+                        source_size_bytes,
                         created_at,
                         updated_at,
                         self._as_bool_int(self._value(row, old_columns, "is_pinned", 0)),
                     ),
                 )
+                if copied_file is not None:
+                    copied_checks.append((int(cursor.lastrowid), copied_file))
                 imported += 1
 
             target_conn.commit()
             check = target_conn.execute("PRAGMA integrity_check").fetchone()
             if not check or str(check[0]).lower() != "ok":
                 raise LegacyImportError("Новая база не прошла проверку целостности после переноса.")
+            fk_violations = target_conn.execute("PRAGMA foreign_key_check").fetchall()
+            if fk_violations:
+                raise LegacyImportError("Новая база содержит нарушения внешних ключей после переноса.")
             current_version = int(target_conn.execute("PRAGMA user_version").fetchone()[0])
             if current_version != Database.SCHEMA_VERSION:
                 raise LegacyImportError("Не удалось привести базу к текущей версии схемы.")
             target_count = int(target_conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0])
             if target_count != imported:
                 raise LegacyImportError("Количество записей после переноса не совпало с исходной базой.")
+            for inserted_id, staged_file in copied_checks:
+                if not staged_file.is_file():
+                    raise LegacyImportError(
+                        f"Скопированный документ отсутствует после переноса: {staged_file.name}"
+                    )
+                size_row = target_conn.execute(
+                    "SELECT source_size_bytes FROM requests WHERE id = ?",
+                    (inserted_id,),
+                ).fetchone()
+                recorded_size = int(size_row[0]) if size_row is not None else -1
+                if staged_file.stat().st_size != recorded_size:
+                    raise LegacyImportError(
+                        f"Размер скопированного документа не совпадает с записью в базе: {staged_file.name}"
+                    )
         except (sqlite3.Error, OSError) as error:
             target_conn.rollback()
             if isinstance(error, LegacyImportError):

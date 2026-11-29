@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.ui.delegates import DocumentActionsDelegate
-from app.ui.styles import PRIMARY_COLOR, PRIMARY_HOVER
+from app.ui.styles import PRIMARY_COLOR, PRIMARY_HOVER, PAGE_TITLE_STYLE, PAGE_SUBTITLE_STYLE
 from app.ui.widgets import create_card
 
 
@@ -56,9 +56,9 @@ class DocumentsPage(QWidget):
         title_layout = QVBoxLayout()
         title_layout.setSpacing(3)
         title = QLabel("Документы")
-        title.setStyleSheet("font-size:28px; font-weight:750; color:#0F172A; letter-spacing:-0.35px;")
+        title.setStyleSheet(PAGE_TITLE_STYLE)
         description = QLabel("Исходные файлы, прикреплённые к запросам")
-        description.setStyleSheet("color:#64748B; font-size:13px; font-weight:500;")
+        description.setStyleSheet(PAGE_SUBTITLE_STYLE)
         title_layout.addWidget(title)
         title_layout.addWidget(description)
 

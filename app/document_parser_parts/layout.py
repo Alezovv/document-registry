@@ -579,6 +579,13 @@ class LayoutAnalysisMixin:
                     best = (score, term)
         return best[1] if best[0] >= threshold else ""
 
+    @staticmethod
+    def _safe_page_index(block: dict[str, Any]) -> int:
+        try:
+            return int(block.get("page_index", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
     @classmethod
     def _split_zones(cls, text: str, blocks: list[dict[str, Any]]) -> tuple[str, str, str]:
         lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -587,14 +594,11 @@ class LayoutAnalysisMixin:
             return "", "", ""
 
         if blocks:
-            try:
-                page_indices = [int(b.get("page_index", 0) or 0) for b in blocks]
-                first_page = min(page_indices) if page_indices else 0
-                last_page = max(page_indices) if page_indices else first_page
-            except (TypeError, ValueError):
-                first_page = last_page = 0
-            first_blocks = [b for b in blocks if int(b.get("page_index", 0) or 0) == first_page]
-            last_blocks = [b for b in blocks if int(b.get("page_index", 0) or 0) == last_page]
+            page_indices = [cls._safe_page_index(b) for b in blocks]
+            first_page = min(page_indices) if page_indices else 0
+            last_page = max(page_indices) if page_indices else first_page
+            first_blocks = [b for b in blocks if cls._safe_page_index(b) == first_page]
+            last_blocks = [b for b in blocks if cls._safe_page_index(b) == last_page]
             max_y = max((float(b.get("y2", 0) or 0) for b in first_blocks), default=0.0)
             last_max_y = max((float(b.get("y2", 0) or 0) for b in last_blocks), default=max_y)
             if max_y > 0:

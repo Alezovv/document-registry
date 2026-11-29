@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 class DiagnosticsDialog(QDialog):
     check_requested = Signal()
+    integrity_check_requested = Signal()
     package_requested = Signal()
     open_logs_requested = Signal()
     open_data_requested = Signal()
@@ -82,6 +83,7 @@ class DiagnosticsDialog(QDialog):
         actions.setVerticalSpacing(8)
         action_specs = (
             ("Проверить состояние", self.check_requested),
+            ("Проверить целостность данных", self.integrity_check_requested),
             ("Создать диагностический пакет", self.package_requested),
             ("Открыть данные", self.open_data_requested),
             ("Открыть логи", self.open_logs_requested),
@@ -90,6 +92,7 @@ class DiagnosticsDialog(QDialog):
             ("Проверить дубликаты", self.duplicate_scan_requested),
             ("Скопировать сведения", self.copy_requested),
         )
+        self.integrity_button: QPushButton | None = None
         for index, (text, signal) in enumerate(action_specs):
             button = QPushButton(text)
             button.setMinimumHeight(38)
@@ -99,10 +102,18 @@ class DiagnosticsDialog(QDialog):
                 "QPushButton:hover { background:#F8FAFC; border-color:#98A2B3; }"
             )
             button.clicked.connect(signal.emit)
+            if signal is self.integrity_check_requested:
+                self.integrity_button = button
             actions.addWidget(button, index // 3, index % 3)
         for column in range(3):
             actions.setColumnStretch(column, 1)
         root.addLayout(actions)
+
+    def set_integrity_busy(self, busy: bool) -> None:
+        btn = getattr(self, "integrity_button", None)
+        if btn is not None:
+            btn.setEnabled(not busy)
+            btn.setText("Проверка целостности..." if busy else "Проверить целостность данных")
 
     def _build_system_tab(self) -> QWidget:
         page = QWidget()
@@ -218,21 +229,27 @@ class DiagnosticsDialog(QDialog):
         return {
             "starting": "Запуск",
             "waiting": "Ожидание приложения",
+            "wait_app": "Ожидание приложения",
             "wait_for_exit": "Ожидание приложения",
             "verify": "Проверка пакета",
             "verify_package": "Проверка пакета",
             "extract": "Распаковка",
             "preflight": "Предварительная проверка",
+            "precheck": "Предварительная проверка",
             "backup": "Резервная копия",
             "database": "Подготовка БД",
+            "migrate": "Миграция БД",
             "migrate_database": "Миграция БД",
             "install": "Установка файлов",
+            "activate": "Установка файлов",
             "final_check": "Финальная проверка",
             "verify_install": "Финальная проверка",
             "rollback": "Откат",
             "launch": "Запуск приложения",
+            "restart": "Запуск приложения",
             "done": "Готово",
             "complete": "Готово",
+            "failed": "Ошибка",
         }.get(key, str(value or ""))
 
     @staticmethod

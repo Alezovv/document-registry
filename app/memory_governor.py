@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import gc
 import logging
+import threading
 import time
 
 from app.memory_metrics import process_memory_info, system_memory_status, trim_process_working_set
@@ -29,6 +30,18 @@ class MemoryDecision:
     action: str
     release_ocr: bool
     allow_heavy_task: bool
+
+
+_WS_TRIM_LOCK = threading.Lock()
+
+
+def _trim_working_set_safely() -> None:
+    if not _WS_TRIM_LOCK.acquire(blocking=False):
+        return
+    try:
+        trim_process_working_set()
+    finally:
+        _WS_TRIM_LOCK.release()
 
 
 class MemoryGovernor:
@@ -161,16 +174,36 @@ class MemoryGovernor:
             release_callback()
         return self.cleanup(trim=decision.action in {"block", "critical", "emergency", "absolute"})
 
-    def finalize_batch(self, release_callback=None) -> MemoryDecision:
+    def finalize_batch(
+        self,
+        release_callback=None,
+        *,
+        force_release: bool = False,
+        async_trim: bool = True,
+    ) -> MemoryDecision:
         """Return a completed OCR queue to a stable idle footprint.
 
-        The model is always released at the end of a queue. Economy mode also
-        asks Windows to reclaim unused working-set pages once, at a safe point,
-        rather than trimming during inference.
+        Warm ONNX/NER sessions stay loaded while memory pressure is
+        normal/cleanup so back-to-back imports avoid cold-start overhead.
+        Engines are unloaded immediately only when memory pressure requires it
+        or when ``force_release=True`` (idle timer expiry / app shutdown).
+        Economy mode reclaims unused working-set pages once at this safe boundary
+        without blocking the caller thread synchronously by default.
         """
-        if callable(release_callback):
+        decision = self.sample()
+        should_release = force_release or decision.release_ocr or (
+            decision.action not in {"normal", "cleanup"}
+        )
+        if callable(release_callback) and should_release:
             release_callback()
         gc.collect()
         if self.enabled:
-            trim_process_working_set()
+            if async_trim:
+                threading.Thread(
+                    target=_trim_working_set_safely,
+                    name="docreg-ws-trim",
+                    daemon=True,
+                ).start()
+            else:
+                trim_process_working_set()
         return self.sample()

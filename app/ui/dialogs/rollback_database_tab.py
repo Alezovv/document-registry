@@ -3,7 +3,6 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime
 from html import escape
-import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -485,8 +484,8 @@ class RollbackDatabaseTab(QWidget):
                         ck_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                     shutil.copy2(live_db, backup_target)
 
-            # Preferred path uses SQLite's backup API. Only the fallback performs
-            # an atomic same-volume replacement, after both WALs are checkpointed.
+            # Restore strictly via SQLite's online backup API so WAL/SHM state is
+            # never mixed with an uncoordinated os.replace() of live_db.
             try:
                 with closing(sqlite3.connect(candidate_tmp, timeout=10.0)) as src_conn, closing(
                     sqlite3.connect(live_db, timeout=10.0)
@@ -494,30 +493,15 @@ class RollbackDatabaseTab(QWidget):
                     dst_conn.execute("PRAGMA busy_timeout = 10000")
                     src_conn.backup(dst_conn)
                     # The backup API has committed a consistent destination at
-                    # this point. A busy checkpoint must not turn a successful
-                    # restore into the fallback file-replacement path.
+                    # this point. A busy checkpoint does not invalidate it.
                     try:
                         dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                     except sqlite3.Error:
                         pass
-            except Exception:
-                with closing(sqlite3.connect(candidate_tmp, timeout=10.0)) as candidate_conn:
-                    candidate_conn.execute("PRAGMA busy_timeout = 10000")
-                    checkpoint = candidate_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    if checkpoint and int(checkpoint[0]) != 0:
-                        raise RuntimeError("Не удалось выполнить checkpoint WAL для снимка базы.")
-                    mode = candidate_conn.execute("PRAGMA journal_mode = DELETE").fetchone()
-                    if mode and str(mode[0]).lower() != "delete":
-                        raise RuntimeError("Не удалось отключить WAL у снимка базы.")
-                with closing(sqlite3.connect(live_db, timeout=10.0)) as live_conn:
-                    live_conn.execute("PRAGMA busy_timeout = 10000")
-                    checkpoint = live_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                    if checkpoint and int(checkpoint[0]) != 0:
-                        raise RuntimeError("Не удалось выполнить checkpoint WAL рабочей базы.")
-                    mode = live_conn.execute("PRAGMA journal_mode = DELETE").fetchone()
-                    if mode and str(mode[0]).lower() != "delete":
-                        raise RuntimeError("Не удалось безопасно переключить рабочую базу из WAL.")
-                os.replace(candidate_tmp, live_db)
+            except Exception as error:
+                raise RuntimeError(
+                    f"Не удалось безопасно восстановить рабочую базу данных из снимка: {error}"
+                ) from error
             return live_db
         finally:
             candidate_tmp.unlink(missing_ok=True)
@@ -635,22 +619,40 @@ class RollbackDatabaseTab(QWidget):
         if confirm != QMessageBox.StandardButton.Yes:
             return
 
+        rollback_root = self.service.rollback_backups_dir.resolve()
         db_path = self._resolve_snapshot_db_path(self._selected_snapshot)
-        if db_path and db_path.is_file():
+        if db_path and db_path.resolve().parent == rollback_root:
             # Гарантируем, что файл удаляется только внутри rollback_backups_dir
-            if db_path.resolve().parent == self.service.rollback_backups_dir.resolve():
+            if db_path.is_file():
                 try:
                     db_path.unlink()
                 except Exception as e:
                     QMessageBox.warning(self, "Внимание", f"Не удалось удалить файл БД: {e}")
+                    return
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{db_path}{suffix}")
+                if sidecar.resolve().parent == rollback_root:
+                    try:
+                        sidecar.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         # Удаление соответствующего json
+        selected_created_at = str(self._selected_snapshot.get("created_at") or "").strip()
+        selected_db_file = str(self._selected_snapshot.get("database_file") or "").strip()
+        target_db_name = db_path.name if db_path else selected_db_file
         for meta_file in self.service.rollback_backups_dir.glob("*.json"):
             try:
                 raw = loads_json_with_fallback(meta_file)
-                if raw.get("created_at") == self._selected_snapshot.get("created_at") or (
-                    db_path and raw.get("database_file") == db_path.name
-                ):
+                raw_db_file = str(raw.get("database_file") or "").strip()
+                raw_created_at = str(raw.get("created_at") or "").strip()
+                if target_db_name and raw_db_file:
+                    matched = raw_db_file == target_db_name
+                elif not raw_db_file and selected_created_at and raw_created_at:
+                    matched = raw_created_at == selected_created_at
+                else:
+                    matched = False
+                if matched:
                     meta_file.unlink(missing_ok=True)
                     break
             except Exception:

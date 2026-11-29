@@ -27,8 +27,14 @@ class LegacyImportWorker(QThread):
         task_started = False
         try:
             if resource_profile_from_environment().economy_memory_policy:
-                task_started = COORDINATOR.wait_start("legacy_import", timeout=30.0)
+                task_started = COORDINATOR.wait_start(
+                    "legacy_import",
+                    timeout=30.0,
+                    should_cancel=self.isInterruptionRequested,
+                )
                 if not task_started:
+                    if self.isInterruptionRequested():
+                        raise LegacyImportError("Перенос отменён.")
                     raise LegacyImportError("Экономный режим: дождитесь завершения OCR/backup и повторите импорт старой базы.")
             result = self.service.migrate(
                 self.source_db,

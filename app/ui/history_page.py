@@ -43,6 +43,9 @@ class HistoryPage(QWidget):
     def __init__(self, request_service, parent=None):
         super().__init__(parent)
         self.request_service = request_service
+        self._page_size = 150
+        self._total_history_count = 0
+        self._all_loaded = False
         self._search_cache: list[str] = []
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
@@ -69,7 +72,7 @@ class HistoryPage(QWidget):
         title_layout = QVBoxLayout()
         title_layout.setSpacing(3)
         title = QLabel("История изменений")
-        title.setStyleSheet("font-size:28px; font-weight:750; color:#0F172A; letter-spacing:-0.35px;")
+        title.setStyleSheet("font-size:26px; font-weight:750; color:#0F172A; letter-spacing:-0.3px;")
         description = QLabel("Журнал действий с запросами (хранятся последние 2 000 записей)")
         description.setStyleSheet("color:#64748B; font-size:13px; font-weight:500;")
         title_layout.addWidget(title)
@@ -178,11 +181,32 @@ class HistoryPage(QWidget):
             """
         )
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(0, 155)
+        self.table.setColumnWidth(1, 175)
         self.table.cellDoubleClicked.connect(self.show_history_details)
-        layout.addWidget(self.table)
+        layout.addWidget(self.table, 1)
+
+        self.paging_bar = QFrame(card)
+        paging_layout = QHBoxLayout(self.paging_bar)
+        paging_layout.setContentsMargins(12, 8, 12, 10)
+        self.paging_label = QLabel("")
+        self.paging_label.setStyleSheet("color:#667085; font-size:11px; font-weight:600;")
+        self.load_more_button = QPushButton("Показать ещё")
+        self.load_more_button.setFixedHeight(32)
+        self.load_more_button.setStyleSheet(
+            "QPushButton { background:#FFFFFF; color:#344054; border:1px solid #D0D5DD; "
+            "border-radius:8px; padding:0 14px; font-size:11px; font-weight:650; } "
+            "QPushButton:hover { background:#F8FAFC; border-color:#98A2B3; }"
+        )
+        self.load_more_button.clicked.connect(self._load_more)
+        paging_layout.addWidget(self.paging_label)
+        paging_layout.addStretch()
+        paging_layout.addWidget(self.load_more_button)
+        self.paging_bar.hide()
+        layout.addWidget(self.paging_bar)
         return card
 
     @staticmethod
@@ -334,16 +358,39 @@ class HistoryPage(QWidget):
             )
 
     def load_history(self):
+        total_count: int | None = None
         try:
-            self.request_service.trim_history(2000)
+            raw_count = self.request_service.get_history_count()
+            if isinstance(raw_count, (int, float)):
+                total_count = int(raw_count)
+                if total_count > 2100:
+                    self.request_service.trim_history(2000)
+                    total_count = int(self.request_service.get_history_count())
         except Exception:
-            pass
-        history = self.request_service.get_history(limit=2000, include_snapshot=False)
-        search_cache: list[str] = []
+            total_count = None
+
+        history = self.request_service.get_history(
+            limit=self._page_size, offset=0, include_snapshot=False
+        )
+        if total_count is None:
+            total_count = len(history)
+        self._total_history_count = max(total_count, len(history))
+        self._all_loaded = len(history) >= self._total_history_count
+        self._search_cache = []
+        self.table.setRowCount(0)
+        self._append_history_rows(history)
+        self._update_paging_ui()
+        self.filter_history(self.search_input.text())
+
+    def _append_history_rows(self, records) -> None:
+        if not records:
+            return
+        start_row = self.table.rowCount()
         self.table.setUpdatesEnabled(False)
         try:
-            self.table.setRowCount(len(history))
-            for row, record in enumerate(history):
+            self.table.setRowCount(start_row + len(records))
+            for offset, record in enumerate(records):
+                row = start_row + offset
                 created_at = record["created_at"] or ""
                 action = record["action"] or ""
                 raw_description = record["description"] or ""
@@ -365,25 +412,65 @@ class HistoryPage(QWidget):
                 description_item.setToolTip(display_description)
                 self.table.setItem(row, 2, description_item)
 
-                search_cache.append(
+                self._search_cache.append(
                     f"{created_at} {action_text} {display_description}".casefold()
                 )
         finally:
             self.table.setUpdatesEnabled(True)
-        self._search_cache = search_cache
+
+    def _load_more(self, *, count: int | None = None) -> None:
+        loaded = len(self._search_cache)
+        if self._all_loaded or loaded >= self._total_history_count:
+            self._all_loaded = True
+            self._update_paging_ui()
+            return
+        batch_limit = int(count) if count is not None else self._page_size
+        more = self.request_service.get_history(
+            limit=batch_limit, offset=loaded, include_snapshot=False
+        )
+        if more:
+            self._append_history_rows(more)
+        new_loaded = len(self._search_cache)
+        if not more or len(more) < batch_limit or new_loaded >= self._total_history_count:
+            self._all_loaded = True
+        self._update_paging_ui()
         self.filter_history(self.search_input.text())
+
+    def _update_paging_ui(self) -> None:
+        loaded = len(self._search_cache)
+        total = max(self._total_history_count, loaded)
+        has_more = (not self._all_loaded) and loaded < total
+        self.paging_label.setText(f"Показано: {loaded} из {total}")
+        self.load_more_button.setVisible(has_more)
+        self.paging_bar.setVisible(has_more)
 
     def _apply_search_filter(self):
         self.filter_history(self.search_input.text())
 
     def filter_history(self, text):
         needle = (text or "").strip().casefold()
+        if needle and not self._all_loaded and len(self._search_cache) < min(2000, self._total_history_count):
+            remaining = min(2000, self._total_history_count) - len(self._search_cache)
+            if remaining > 0:
+                more = self.request_service.get_history(
+                    limit=remaining, offset=len(self._search_cache), include_snapshot=False
+                )
+                if more:
+                    self._append_history_rows(more)
+                self._all_loaded = True
+                self._update_paging_ui()
+
         visible_count = 0
         for row, searchable in enumerate(self._search_cache):
             match = not needle or needle in searchable
             self.table.setRowHidden(row, not match)
             visible_count += int(match)
-        self.search_count.setText(f"Записей: {visible_count}")
+        loaded = len(self._search_cache)
+        total = max(self._total_history_count, loaded)
+        if not needle and loaded < total:
+            self.search_count.setText(f"Показано: {loaded} из {total}")
+        else:
+            self.search_count.setText(f"Записей: {visible_count}")
 
     def show_history_details(self, row, _column):
         date_item = self.table.item(row, 0)

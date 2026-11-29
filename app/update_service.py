@@ -24,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from app import __version__
 from app.app_paths import AppPaths, get_app_paths
 from app.db_migrations import (
     CURRENT_SCHEMA_VERSION,
@@ -55,13 +56,10 @@ LEGACY_PENDING_UPDATER_RELATIVE_PATH = Path("updater") / "DocumentRegistryUpdate
 UPDATER_PACKAGE_MEMBER = "payload/updater/DocumentRegistryUpdater.exe"
 LEGACY_UPDATER_PACKAGE_MEMBER = "payload/updater/DocumentRegistryUpdater.next.exe"
 MAX_BOOTSTRAP_UPDATER_BYTES = 128 * 1024 * 1024
-_VERSION_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?\s*$")
+_VERSION_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z._-]+)?\s*$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,}$")
-_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
-)
+_USER_AGENT = f"DocumentRegistry/{__version__}"
 
 
 class UpdateError(RuntimeError):
@@ -275,6 +273,21 @@ class UpdateService:
             return self._check_local_source(Path(source_text).expanduser(), current_version)
         return self._check_google_drive(current_version)
 
+    def fetch_latest_release(self, source_dir: str | Path | None = None) -> UpdateInfo:
+        """Return the latest release from manifest.json regardless of installed version."""
+        source_text = str(source_dir or "").strip()
+        if source_text:
+            info = self._check_local_source(
+                Path(source_text).expanduser(), None, direction="latest"
+            )
+        else:
+            if not self.manifest_file_id:
+                raise UpdateNotConfigured("Не настроен источник обновлений для восстановления.")
+            info = self._check_google_drive(None, direction="latest")
+        if info is None:
+            raise UpdateNotReady("В manifest.json не найдена актуальная версия для восстановления.")
+        return info
+
     def list_rollback_versions(
         self,
         source_dir: str | Path | None,
@@ -423,7 +436,13 @@ class UpdateService:
                 continue
         return found
 
-    def _check_local_source(self, source: Path, current_version: str) -> UpdateInfo | None:
+    def _check_local_source(
+        self,
+        source: Path,
+        current_version: str | None,
+        *,
+        direction: str = "newer",
+    ) -> UpdateInfo | None:
         manifest_path = source / MANIFEST_FILE_NAME
         if not manifest_path.is_file():
             raise UpdateNotReady("manifest.json не найден в локальной папке обновлений.")
@@ -432,7 +451,7 @@ class UpdateService:
         except (OSError, json.JSONDecodeError, UnicodeDecodeError) as error:
             raise UpdateNotReady(f"Не удалось прочитать manifest.json: {error}") from error
 
-        parsed = self._parse_manifest(raw, current_version)
+        parsed = self._parse_manifest(raw, current_version, direction=direction)
         if parsed is None:
             return None
         (
@@ -465,7 +484,12 @@ class UpdateService:
             source="local",
         )
 
-    def _check_google_drive(self, current_version: str) -> UpdateInfo | None:
+    def _check_google_drive(
+        self,
+        current_version: str | None,
+        *,
+        direction: str = "newer",
+    ) -> UpdateInfo | None:
         if not self.manifest_file_id:
             return None
         # Do not enumerate/scrape the Drive folder.  Google changes folder HTML
@@ -477,7 +501,7 @@ class UpdateService:
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
             raise UpdateError(f"Некорректный manifest.json на Google Drive: {error}") from error
 
-        parsed = self._parse_manifest(raw, current_version)
+        parsed = self._parse_manifest(raw, current_version, direction=direction)
         if parsed is None:
             return None
         (
@@ -675,7 +699,7 @@ class UpdateService:
     def _parse_manifest_entries(
         self,
         raw: object,
-        current_version: str,
+        current_version: str | None,
         *,
         direction: str = "newer",
     ) -> list[tuple[str, str, str, str, int, int, str]]:
@@ -684,10 +708,11 @@ class UpdateService:
         if int(raw.get("format_version", 0) or 0) != MANIFEST_FORMAT_VERSION:
             raise UpdateError("Версия формата manifest.json не поддерживается.")
 
-        try:
-            parse_version(current_version)
-        except ValueError as error:
-            raise UpdateError(str(error)) from error
+        if direction != "latest":
+            try:
+                parse_version(current_version or "")
+            except ValueError as error:
+                raise UpdateError(str(error)) from error
 
         raw_entries: list[dict] = []
         if "version" in raw:
@@ -716,15 +741,15 @@ class UpdateService:
                     raise UpdateError(str(error)) from error
                 continue
 
-            if direction == "newer" and not is_newer_version(version_str, current_version):
+            if direction == "newer" and current_version is not None and not is_newer_version(version_str, current_version):
                 continue
-            if direction == "older" and not is_older_version(version_str, current_version):
+            if direction == "older" and current_version is not None and not is_older_version(version_str, current_version):
                 continue
 
             try:
                 parsed_item = self._parse_single_entry(item)
             except UpdateError:
-                if idx == 0 and direction == "newer":
+                if idx == 0 and direction in {"newer", "latest"}:
                     raise
                 continue
             if ver_tuple not in by_ver:
@@ -732,8 +757,14 @@ class UpdateService:
 
         return [by_ver[k] for k in sorted(by_ver.keys(), reverse=True)]
 
-    def _parse_manifest(self, raw: object, current_version: str):
-        matches = self._parse_manifest_entries(raw, current_version, direction="newer")
+    def _parse_manifest(
+        self,
+        raw: object,
+        current_version: str | None,
+        *,
+        direction: str = "newer",
+    ):
+        matches = self._parse_manifest_entries(raw, current_version, direction=direction)
         if not matches:
             return None
         return matches[0]
@@ -1028,13 +1059,29 @@ class UpdateService:
         user cancellation.  Pressing "Обновить" again resumes from that file.
         The installed application is not touched during this phase.
         """
+        if should_cancel is not None and should_cancel():
+            raise UpdateDownloadCancelled("Скачивание обновления отменено.")
+
+        try:
+            parse_version(info.version)
+        except ValueError as error:
+            raise UpdateError(str(error)) from error
+
         self.download_dir.mkdir(parents=True, exist_ok=True)
+        download_root = self.download_dir.resolve(strict=False)
         destination = self.download_dir / f"DocumentRegistry_{info.version}_update.zip"
+        if destination.resolve(strict=False).parent != download_root:
+            raise UpdateError(f"Некорректный путь загрузки для версии {info.version!r}.")
         temporary = destination.with_suffix(destination.suffix + ".part")
 
         if destination.is_file():
             try:
-                if destination.stat().st_size == info.size_bytes and sha256_file(destination) == info.sha256:
+                if (
+                    destination.stat().st_size == info.size_bytes
+                    and sha256_file(destination).lower() == str(info.sha256 or "").lower()
+                ):
+                    if should_cancel is not None and should_cancel():
+                        raise UpdateDownloadCancelled("Скачивание обновления отменено.")
                     if progress is not None:
                         progress(info.size_bytes, info.size_bytes)
                     self._cleanup_old_downloads(keep=destination, keep_partial=temporary)
@@ -1136,28 +1183,25 @@ class UpdateService:
         opener, response, resolved_url = self._open_drive_binary(
             info.package_file_id, timeout=UPDATE_DOWNLOAD_TIMEOUT_SECONDS
         )
-        response.close()
-
-        headers: dict[str, str] = {}
         if start_size:
-            headers["Range"] = f"bytes={start_size}-"
-        response = self._request(
-            opener,
-            resolved_url,
-            timeout=UPDATE_DOWNLOAD_TIMEOUT_SECONDS,
-            headers=headers,
-        )
-
-        status = getattr(response, "status", getattr(response, "getcode", lambda: 200)())
-        if start_size and status != 206:
             response.close()
-            start_size = 0
-            temporary.unlink(missing_ok=True)
+            headers = {"Range": f"bytes={start_size}-"}
             response = self._request(
                 opener,
                 resolved_url,
                 timeout=UPDATE_DOWNLOAD_TIMEOUT_SECONDS,
+                headers=headers,
             )
+            status = getattr(response, "status", getattr(response, "getcode", lambda: 200)())
+            if status != 206:
+                response.close()
+                start_size = 0
+                temporary.unlink(missing_ok=True)
+                response = self._request(
+                    opener,
+                    resolved_url,
+                    timeout=UPDATE_DOWNLOAD_TIMEOUT_SECONDS,
+                )
 
         try:
             headers_obj = getattr(response, "headers", None)
@@ -1177,6 +1221,7 @@ class UpdateService:
 
         mode = "ab" if start_size else "wb"
         done = start_size
+        oversized = False
         try:
             with temporary.open(mode) as target:
                 while True:
@@ -1196,14 +1241,18 @@ class UpdateService:
                     target.write(chunk)
                     done += len(chunk)
                     if done > info.size_bytes:
-                        temporary.unlink(missing_ok=True)
-                        raise UpdateError(
-                            f"Размер скачиваемого пакета ({done} байт) превысил заявленный в манифесте лимит ({info.size_bytes} байт)."
-                        )
+                        oversized = True
+                        break
                     if progress is not None:
                         progress(done, info.size_bytes)
         finally:
             response.close()
+
+        if oversized:
+            temporary.unlink(missing_ok=True)
+            raise UpdateError(
+                f"Размер скачиваемого пакета ({done} байт) превысил заявленный в манифесте лимит ({info.size_bytes} байт)."
+            )
 
         try:
             actual_size = temporary.stat().st_size
@@ -1229,6 +1278,23 @@ class UpdateService:
     # ------------------------------------------------------------------
     # Installation hand-off
     # ------------------------------------------------------------------
+    @staticmethod
+    def _cleanup_old_bootstrap_dirs(bootstrap_root: Path) -> None:
+        if not bootstrap_root.is_dir():
+            return
+        try:
+            entries = list(bootstrap_root.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def _prepare_bootstrap_updater(
         self,
         package: str | Path,
@@ -1236,19 +1302,30 @@ class UpdateService:
         *,
         rollback: bool = False,
     ) -> Path:
-        """Extract the updater into Windows TEMP.
+        """Extract the updater into data/updates/bootstrap.
 
         For rollback transitions, prefer the currently installed updater if available,
         since the current version contains the newest schema downgrade logic,
         pre-update backups, and updater UI resilience. For forward updates, use the
         updater carried inside the verified new package.
         """
+        package_path = Path(package).resolve(strict=False)
+        if not package_path.is_file():
+            raise UpdateError("Локальный пакет обновления не найден.")
+        actual_hash = sha256_file(package_path)
+        if actual_hash.lower() != str(info.sha256 or "").lower():
+            raise UpdateError(
+                "SHA-256 локального пакета не совпадает с manifest.json. "
+                "Updater не запущен."
+            )
+
+        bootstrap_root = Path(self.paths.data) / "updates" / "bootstrap"
         if rollback:
             installed_updater = self.paths.executable_dir / UPDATER_RELATIVE_PATH
             if installed_updater.is_file() and installed_updater.stat().st_size > 0:
-                bootstrap_root = Path(tempfile.gettempdir()) / "DocumentRegistry" / "updater_bootstrap"
                 try:
                     bootstrap_root.mkdir(parents=True, exist_ok=True)
+                    self._cleanup_old_bootstrap_dirs(bootstrap_root)
                     bootstrap_dir = Path(
                         tempfile.mkdtemp(
                             prefix=f"rollback_v{str(info.version).replace('.', '_')}_",
@@ -1260,19 +1337,9 @@ class UpdateService:
                     return updater
                 except OSError as error:
                     logger.warning(
-                        "Не удалось скопировать установленный updater в TEMP (%s); используем updater из пакета",
+                        "Не удалось скопировать установленный updater в bootstrap (%s); используем updater из пакета",
                         error,
                     )
-
-        package_path = Path(package).resolve(strict=False)
-        if not package_path.is_file():
-            raise UpdateError("Локальный пакет обновления не найден.")
-        actual_hash = sha256_file(package_path)
-        if actual_hash.lower() != str(info.sha256 or "").lower():
-            raise UpdateError(
-                "SHA-256 локального пакета не совпадает с manifest.json. "
-                "Updater не запущен."
-            )
 
         try:
             archive = zipfile.ZipFile(package_path, "r")
@@ -1297,9 +1364,9 @@ class UpdateService:
                     "В пакете обновления отсутствует updater/DocumentRegistryUpdater.exe."
                 )
 
-            bootstrap_root = Path(tempfile.gettempdir()) / "DocumentRegistry" / "updater_bootstrap"
             try:
                 bootstrap_root.mkdir(parents=True, exist_ok=True)
+                self._cleanup_old_bootstrap_dirs(bootstrap_root)
                 bootstrap_dir = Path(
                     tempfile.mkdtemp(
                         prefix=f"v{str(info.version).replace('.', '_')}_",
@@ -1324,7 +1391,7 @@ class UpdateService:
         return updater
 
     def _prepare_ui_test_updater(self) -> Path:
-        """Copy the newest locally available updater to TEMP for a safe UI test."""
+        """Copy the newest locally available updater to data/updates/ui_test for a safe UI test."""
         install_root = self.paths.executable_dir
         candidates = [
             install_root / LEGACY_PENDING_UPDATER_RELATIVE_PATH,
@@ -1333,9 +1400,10 @@ class UpdateService:
         source = next((candidate for candidate in candidates if candidate.is_file()), None)
         if source is None:
             raise UpdateError("Не найден модуль обновления для проверки окна установки.")
-        bootstrap_root = Path(tempfile.gettempdir()) / "DocumentRegistry" / "updater_ui_test"
+        bootstrap_root = Path(self.paths.data) / "updates" / "ui_test"
         try:
             bootstrap_root.mkdir(parents=True, exist_ok=True)
+            self._cleanup_old_bootstrap_dirs(bootstrap_root)
             bootstrap_dir = Path(tempfile.mkdtemp(prefix="test_", dir=str(bootstrap_root)))
             updater = bootstrap_dir / "DocumentRegistryUpdater.exe"
             shutil.copy2(source, updater)

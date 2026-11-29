@@ -24,7 +24,21 @@ class DocumentController(QObject):
 
     def open_document(self, path):
         try:
-            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+            target = Path(path)
+            if (
+                not target.exists()
+                or target.is_symlink()
+                or not target.is_file()
+                or target.suffix.lower() != ".pdf"
+            ):
+                logger.warning("Отказ открытия не-PDF или некорректного файла: %s", path)
+                QMessageBox.warning(
+                    self.parent_widget,
+                    "Ошибка",
+                    f"Можно открывать только существующие PDF-файлы:\n{path}",
+                )
+                return
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
                 QMessageBox.warning(self.parent_widget, "Ошибка", f"Не удалось открыть документ:\n{path}")
         except Exception as error:
             logger.exception("Ошибка открытия документа %s", path)

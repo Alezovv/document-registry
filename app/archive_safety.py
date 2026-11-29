@@ -15,6 +15,10 @@ from typing import Iterable, Type
 
 _DRIVE_PREFIX = re.compile(r"^[a-zA-Z]:")
 _WINDOWS_FORBIDDEN = frozenset('<>:"|?*')
+
+MAX_ARCHIVE_FILES = 15_000
+MAX_ARCHIVE_TOTAL_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
+MAX_ARCHIVE_SINGLE_FILE_BYTES = 500 * 1024 * 1024  # 500 MB
 _WINDOWS_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),

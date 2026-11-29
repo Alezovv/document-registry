@@ -209,6 +209,7 @@ class UpdateController(QObject):
         self._rollback_backup_error: str | None = None
         self._rollback_backup_warning = ""
         self._install_in_progress = False
+        self._stopped = False
 
     @property
     def install_in_progress(self) -> bool:
@@ -228,6 +229,8 @@ class UpdateController(QObject):
         *,
         manual: bool = False,
     ) -> None:
+        if self._stopped or getattr(self.parent(), "_is_closing", False):
+            return
         if self._check_thread is not None and self._check_thread.isRunning():
             if manual:
                 self.toast("Обновления", "Проверка обновлений уже выполняется.", "info")
@@ -567,13 +570,21 @@ class UpdateController(QObject):
         if import_dialog is not None:
             if bool(getattr(import_dialog, "processing", False)):
                 return "Дождитесь завершения текущей обработки OCR перед обновлением или откатом."
-            for attr in ("worker", "parser_worker"):
-                worker = getattr(import_dialog, attr, None)
+            has_workers = getattr(import_dialog, "has_running_workers", None)
+            if callable(has_workers):
                 try:
-                    if worker is not None and worker.isRunning():
+                    if has_workers():
                         return "Дождитесь завершения текущей обработки OCR перед обновлением или откатом."
                 except RuntimeError:
                     pass
+            else:
+                for attr in ("worker", "parser_worker", "_prefetch_worker"):
+                    worker = getattr(import_dialog, attr, None)
+                    try:
+                        if worker is not None and worker.isRunning():
+                            return "Дождитесь завершения текущей обработки OCR перед обновлением или откатом."
+                    except RuntimeError:
+                        pass
 
         legacy = getattr(main_window, "legacy_import_controller", None)
         legacy_worker = getattr(legacy, "worker", None)
@@ -588,6 +599,42 @@ class UpdateController(QObject):
         try:
             if backup_worker is not None and backup_worker.isRunning():
                 return "Дождитесь завершения резервного копирования или восстановления данных."
+        except RuntimeError:
+            pass
+
+        watch_folder = getattr(main_window, "watch_folder_controller", None)
+        watch_worker = getattr(watch_folder, "_prefetch_worker", None)
+        try:
+            if (
+                (watch_worker is not None and watch_worker.isRunning())
+                or (
+                    watch_folder is not None
+                    and hasattr(watch_folder, "is_prefetch_active")
+                    and watch_folder.is_prefetch_active()
+                )
+                or (
+                    watch_folder is not None
+                    and hasattr(watch_folder, "is_scan_active")
+                    and watch_folder.is_scan_active()
+                )
+            ):
+                return "Дождитесь завершения фонового предпрогона папки сканера перед обновлением или откатом."
+        except RuntimeError:
+            pass
+
+        export_ctrl = getattr(main_window, "export_controller", None)
+        export_worker = getattr(export_ctrl, "worker", None)
+        try:
+            if export_worker is not None and export_worker.isRunning():
+                return "Дождитесь завершения записи Excel перед обновлением или откатом."
+        except RuntimeError:
+            pass
+
+        shahmatka = getattr(main_window, "shahmatka_page", None)
+        shahmatka_worker = getattr(shahmatka, "_generation_worker", None)
+        try:
+            if shahmatka_worker is not None and shahmatka_worker.isRunning():
+                return "Дождитесь завершения генерации шахматки перед обновлением или откатом."
         except RuntimeError:
             pass
 
@@ -750,6 +797,27 @@ class UpdateController(QObject):
         if main_window is not None and hasattr(main_window, "setEnabled"):
             main_window.setEnabled(not busy)
 
+    @staticmethod
+    def _shutdown_background_subsystems(main_window) -> None:
+        if main_window is None:
+            return
+        for attr, method in (
+            ("watch_folder_controller", "stop"),
+            ("data_health_monitor", "stop"),
+            ("search_index_controller", "shutdown"),
+            ("_update_timer", "stop"),
+            ("_auto_backup_timer", "stop"),
+            ("_ocr_idle_timer", "stop"),
+        ):
+            target = getattr(main_window, attr, None)
+            if target is not None:
+                fn = getattr(target, method, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        logger.debug("Не удалось остановить %s.%s()", attr, method, exc_info=True)
+
     def _continue_install_with_backup(
         self,
         info: UpdateInfo,
@@ -763,6 +831,21 @@ class UpdateController(QObject):
             self._install_in_progress = True
 
         main_window = self.parent()
+        if main_window is not None and hasattr(main_window, "_flush_notes_if_loaded"):
+            try:
+                notes_ok = bool(main_window._flush_notes_if_loaded())
+            except Exception:
+                logger.exception("Не удалось сохранить заметки перед обновлением")
+                notes_ok = False
+            if not notes_ok:
+                self._set_install_busy(False)
+                QMessageBox.critical(
+                    self.parent(),
+                    "Откат отменён" if is_rollback else "Обновление отменено",
+                    "Не удалось сохранить заметки перед обновлением. Сохраните изменения и повторите попытку.",
+                )
+                return
+
         try:
             if main_window is not None and hasattr(main_window, "setEnabled"):
                 main_window.setEnabled(False)
@@ -795,8 +878,15 @@ class UpdateController(QObject):
                 str(error) + extra_saved + (f"\n\nДополнительный ZIP не создан: {backup_warning}" if backup_warning else ""),
             )
             return
+        self._shutdown_background_subsystems(main_window)
         if backup_warning:
             logger.warning("Перед откатом не создан дополнительный ZIP: %s", backup_warning)
+        # Signal closeEvent() that the updater is already running and owns the
+        # installation directory. The _closing_for_update flag bypasses the
+        # install_in_progress guard so the main window accepts the quit()
+        # unconditionally, allowing the updater process to proceed.
+        if main_window is not None:
+            main_window._closing_for_update = True
         QApplication.instance().quit()
 
     def _on_prepare_failed(self, message: str, temporary: bool) -> None:
@@ -841,6 +931,7 @@ class UpdateController(QObject):
 
     def stop(self) -> None:
         """Safely interrupt and wait for any background updater threads."""
+        self._stopped = True
         for t in (self._check_thread, self._rollback_check_thread, self._prepare_thread):
             if t is not None and t.isRunning():
                 t.requestInterruption()

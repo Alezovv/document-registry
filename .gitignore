@@ -23,6 +23,9 @@ tests/
 test_.py
 /tools/
 tools/
+/1.py
+/pack_review.py
+review_parts/
 
 # ==============================================================================
 # Virtual Environments
@@ -38,6 +41,7 @@ ENV/
 build/
 dist/
 release/
+/Восстановить_программу.cmd
 
 # ==============================================================================
 # Databases & Runtime Application Data (Confidential / Sensitive)

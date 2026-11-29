@@ -166,6 +166,16 @@ class SmartDateEdit(QWidget):
         self.editor.setEnabled(enabled)
         self.calendar_button.setEnabled(enabled)
 
+    def set_warning_highlight(self, enabled: bool) -> None:
+        """Apply or clear warning highlight on the text editor without wiping button styles."""
+        if enabled:
+            self.editor.setStyleSheet(
+                "border: 1px solid #F79009; background-color: #FFFAEB; "
+                "border-top-right-radius: 0; border-bottom-right-radius: 0;"
+            )
+        else:
+            self.editor.setStyleSheet("")
+
     def setMinimumHeight(self, height: int) -> None:
         super().setMinimumHeight(height)
         self.editor.setMinimumHeight(height)

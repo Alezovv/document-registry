@@ -1,6 +1,7 @@
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QPoint, QRect, QSize, Qt
+from PySide6.QtCore import QDate, QPoint, QRect, QSignalBlocker, QSize, Qt
+from PySide6.QtGui import QTextBlockFormat, QTextCursor
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtWidgets import (
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QProgressBar,
     QMessageBox,
     QMenu,
     QInputDialog,
@@ -22,6 +24,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QScrollArea,
     QSizePolicy,
+    QSplitter,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -35,6 +38,7 @@ from app.ui.dialogs.case_dialog import CaseDialog, CasePickerDialog
 from app.ui.pdf_viewer_mixin import PdfViewerMixin
 from app.ui.request_form_mixin import RequestFormMixin
 from app.ui.styles import APP_STYLE, DIALOG_STYLE, STATUSES
+from app.ui.svg_icons import svg_icon
 
 
 class FlowLayout(QLayout):
@@ -129,6 +133,9 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         parser_diagnostics=None,
         duplicate_info=None,
         request_service=None,
+        batch_index: int | None = None,
+        batch_total: int | None = None,
+        has_more_in_queue: bool = False,
     ):
         super().__init__(parent)
         self.setWindowFlags(
@@ -149,6 +156,10 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         self.parser_diagnostics = parser_diagnostics or {}
         self.duplicate_info = duplicate_info or {}
         self.request_service = request_service
+        self.batch_index = int(batch_index) if batch_index is not None else None
+        self.batch_total = int(batch_total) if batch_total is not None else None
+        self.has_more_in_queue = bool(has_more_in_queue)
+        self.stop_queue_requested: bool = False
         self._pending_case_ids: set[int] = set()
         self._pending_new_case_title = ""
         self._pending_new_case_note = ""
@@ -160,40 +171,28 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         self._pending_highlight_page = None
         self._highlight_field = None
         self._review_buttons: dict[str, QPushButton] = {}
+        self._field_warning_badges: dict[object, QLabel] = {}
+        self._applying_subject_line_height = False
 
         self.pdf_document = QPdfDocument(self)
         self.current_pdf_path = None
 
         req_id = getattr(request, "id", None)
-        self.setWindowTitle(
+        base_title = (
             "Новый запрос"
-            if request is None
-            else (f"Редактирование запроса #{req_id}" if req_id else "Редактирование запроса")
+            if request is None or req_id is None
+            else f"Редактирование запроса #{req_id}"
         )
+        if self.batch_total is not None and self.batch_total > 1:
+            pos = max(1, min(self.batch_total, int(self.batch_index or 1)))
+            self.setWindowTitle(f"{base_title} — Документ {pos} из {self.batch_total}")
+        else:
+            self.setWindowTitle(base_title)
 
         # Стартовый размер формы. Элементы вариантов переносятся внутри полей,
         # поэтому содержимое не должно расширять окно за пределы экрана.
         self.resize(720, 760)
         self.setMinimumSize(500, 600)
-
-        self.setStyleSheet(
-            APP_STYLE + DIALOG_STYLE + """
-            QDialog { background-color: #F8FAFC; }
-            QLabel { color: #344054; }
-            QLineEdit, QDateEdit, QComboBox, QTextEdit {
-                background-color: #FFFFFF; border: 1px solid #D0D5DD; border-radius: 9px;
-                padding: 9px 11px; color: #101828; font-size: 13px; selection-background-color: #DCEBFF;
-            }
-            QLineEdit:hover, QDateEdit:hover, QComboBox:hover, QTextEdit:hover { border-color: #98A2B3; }
-            QLineEdit:focus, QDateEdit:focus, QComboBox:focus, QTextEdit:focus {
-                border: 2px solid #84ADFF; padding: 8px 10px; background-color: #FFFFFF;
-            }
-            QTextEdit { padding: 10px; }
-            QPushButton { min-height: 38px; padding: 8px 16px; border-radius: 9px; font-size: 13px; font-weight: 600; }
-            QComboBox { padding-right: 30px; }
-            QDateEdit { min-height: 20px; }
-            """
-        )
 
         self.setup_ui()
         self.finished.connect(lambda _result: self._cleanup_parser_preview())
@@ -231,9 +230,64 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
                 widget.setDate(parsed)
         elif isinstance(widget, QTextEdit):
             widget.setPlainText(value)
+            if widget is getattr(self, "request_subject", None):
+                self._apply_subject_line_height(apply_all=True)
         elif isinstance(widget, QLineEdit):
             widget.setText(value)
         self._is_dirty = True
+
+    def stop_queue(self) -> None:
+        """Stop remaining queue items and close the current unsaved card immediately."""
+        self.stop_queue_requested = True
+        self._force_closing = True
+        self._is_dirty = False
+        super().reject()
+
+    def _create_field_warning_badge(self, field_widget, parent: QWidget) -> QLabel:
+        badge = QLabel("проверить", parent)
+        badge.setStyleSheet(
+            "QLabel { background-color: #FEF3C7; color: #B45309; "
+            "border: 1px solid #FDE68A; border-radius: 5px; "
+            "padding: 1px 6px; font-size: 10px; font-weight: 600; }"
+        )
+        badge.hide()
+        self._field_warning_badges[field_widget] = badge
+        return badge
+
+    def _apply_subject_line_height(self, *, apply_all: bool = False) -> None:
+        subject = getattr(self, "request_subject", None)
+        if subject is None or self._applying_subject_line_height:
+            return
+        self._applying_subject_line_height = True
+        target_height = 118
+        target_type = QTextBlockFormat.LineHeightTypes.ProportionalHeight.value
+        blocker = QSignalBlocker(subject)
+        try:
+            doc = subject.document()
+            if apply_all:
+                block = doc.begin()
+                while block.isValid():
+                    fmt = block.blockFormat()
+                    if (
+                        fmt.lineHeight() != target_height
+                        or fmt.lineHeightType() != target_type
+                    ):
+                        cursor = QTextCursor(block)
+                        new_fmt = QTextBlockFormat(fmt)
+                        new_fmt.setLineHeight(target_height, target_type)
+                        cursor.mergeBlockFormat(new_fmt)
+                    block = block.next()
+            else:
+                cursor = subject.textCursor()
+                fmt = cursor.blockFormat()
+                if fmt.lineHeight() != target_height or fmt.lineHeightType() != target_type:
+                    edit_cursor = QTextCursor(cursor.block())
+                    new_fmt = QTextBlockFormat(fmt)
+                    new_fmt.setLineHeight(target_height, target_type)
+                    edit_cursor.mergeBlockFormat(new_fmt)
+        finally:
+            del blocker
+            self._applying_subject_line_height = False
 
     def _show_field_review_menu(self, field: str, button: QPushButton) -> None:
         info = field_review_info(self.parser_diagnostics, field)
@@ -290,30 +344,39 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
             info = field_review_info(diagnostics, field)
             value = str(info.get("value", "") or "").strip()
             confidence = float(info.get("confidence", 0.0) or 0.0)
-            if not value and confidence <= 0:
-                continue
             decision = str(info.get("decision", "") or "")
-            warning = decision in {"review", "suggestion", "low_confidence"}
+            missing = not value and confidence <= 0
+            warning = (not missing) and decision in {"review", "suggestion", "low_confidence"}
+            if missing:
+                state_label = "Не найдено"
+                btn_style = (
+                    "QPushButton { background:#F8FAFC; color:#64748B; border:1px solid #E2E8F0; "
+                    "border-radius:7px; padding:0 8px; font-size:10px; font-weight:700; } "
+                    "QPushButton:hover { background:#F1F5F9; }"
+                )
+            elif warning:
+                state_label = "Проверить"
+                btn_style = (
+                    "QPushButton { background:#FFFAEB; color:#B54708; border:1px solid #FEDF89; "
+                    "border-radius:7px; padding:0 8px; font-size:10px; font-weight:700; } "
+                    "QPushButton:hover { background:#FEF0C7; }"
+                )
+            else:
+                state_label = "Распознано"
+                btn_style = (
+                    "QPushButton { background:#F0FDF4; color:#166534; border:1px solid #BBF7D0; "
+                    "border-radius:7px; padding:0 8px; font-size:10px; font-weight:700; } "
+                    "QPushButton:hover { background:#DCFCE7; }"
+                )
             button = QPushButton(
-                f"{FIELD_LABELS.get(field, field)} {self._confidence_text(confidence)}",
+                f"{FIELD_LABELS.get(field, field)} · {state_label}",
                 bar,
             )
             button.setFixedHeight(29)
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             button.setMinimumWidth(button.fontMetrics().horizontalAdvance(button.text()) + 24)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
-            if warning:
-                button.setStyleSheet(
-                    "QPushButton { background:#FFFAEB; color:#B54708; border:1px solid #FEDF89; "
-                    "border-radius:7px; padding:0 8px; font-size:10px; font-weight:700; } "
-                    "QPushButton:hover { background:#FEF0C7; }"
-                )
-            else:
-                button.setStyleSheet(
-                    "QPushButton { background:#F0FDF4; color:#166534; border:1px solid #BBF7D0; "
-                    "border-radius:7px; padding:0 8px; font-size:10px; font-weight:700; } "
-                    "QPushButton:hover { background:#DCFCE7; }"
-                )
+            button.setStyleSheet(btn_style)
             source = str(info.get("source", "") or (diagnostics.get("field_sources") or {}).get(field, ""))
             button.setToolTip(
                 f"Уверенность: {self._confidence_text(confidence)}\n"
@@ -747,25 +810,23 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
 
         chips_widget = QWidget(parent_widget)
         chips_widget.setMinimumWidth(0)
-        chips_widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        chips_policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        chips_policy.setHeightForWidth(True)
+        chips_widget.setSizePolicy(chips_policy)
         chips_layout = FlowLayout(chips_widget, spacing=6)
         for alt in alternatives[:3]:
             val = str(alt.get("value", "") or "").strip()
-            conf = self._confidence_text(float(alt.get("confidence", 0.0) or 0.0))
-            src = str(alt.get("source", "") or "parser")
 
             chip = QPushButton(parent=chips_widget)
             chip.setProperty("_is_alternative_chip", True)
             chip._is_alternative_chip = True
-            chip.setText(f"↻ {chip.fontMetrics().elidedText(val, Qt.TextElideMode.ElideMiddle, 165)} ({conf})")
+            chip.setText(f"+ {chip.fontMetrics().elidedText(val, Qt.TextElideMode.ElideMiddle, 200)}")
             chip.setFixedHeight(26)
             chip.setMaximumWidth(240)
             chip.setMinimumWidth(0)
             chip.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setToolTip(
-                f"Нажмите, чтобы подставить вариант:\n{val}\nУверенность: {conf} · Источник: {src}"
-            )
+            chip.setToolTip(val)
             chip.setStyleSheet(
                 "QPushButton { background:#EFF6FF; color:#1D4ED8; border:1px solid #BFDBFE; "
                 "border-radius:6px; padding:1px 7px; font-size:10px; font-weight:600; min-height:21px; } "
@@ -781,6 +842,13 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
     def _apply_alternative_chip(self, field: str, value: str) -> None:
         self._set_review_field_value(field, value)
         widget = self._review_widget(field)
+        if isinstance(widget, SmartDateEdit):
+            if hasattr(widget, "set_warning_highlight"):
+                widget.set_warning_highlight(False)
+            elif hasattr(widget, "editor"):
+                widget.editor.setStyleSheet("")
+        elif widget is not None:
+            widget.setStyleSheet("")
         self._clear_field_warning(widget)
         if hasattr(self, "pdf_container") and self.pdf_container.isVisible():
             self.focus_parser_source(field, silent=True)
@@ -869,7 +937,7 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
                 + f"Parser: {self._confidence_text(confidence)}, {decision or 'без решения'}"
             )
             if needs_review(self.parser_diagnostics, field):
-                widget.setStyleSheet("border: 1px solid #F79009; background-color: #FFFAEB;")
+                self._apply_field_warning(widget)
 
     def _cleanup_parser_preview(self):
         try:
@@ -909,12 +977,19 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         allow_clear: bool = False,
     ):
         box = QWidget(parent)
+        box.setMinimumWidth(0)
         layout = QVBoxLayout(box)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
+        label_row = QHBoxLayout()
+        label_row.setContentsMargins(0, 0, 0, 0)
+        label_row.setSpacing(6)
         label = QLabel(label_text, box)
         label.setObjectName("fieldLabel")
-        layout.addWidget(label)
+        label_row.addWidget(label)
+        label_row.addStretch(1)
+        label_row.addWidget(self._create_field_warning_badge(edit, box))
+        layout.addLayout(label_row)
         layout.addWidget(edit)
 
         quick = QHBoxLayout()
@@ -964,16 +1039,44 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         root_h_layout.setSpacing(0)
         self.root_h_layout = root_h_layout
 
+        self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.content_splitter.setObjectName("requestContentSplitter")
+        self.content_splitter.setChildrenCollapsible(False)
+        self.content_splitter.setHandleWidth(4)
+        self.content_splitter.setStyleSheet(
+            "QSplitter#requestContentSplitter::handle { background-color: #E2E8F0; }"
+        )
+        root_h_layout.addWidget(self.content_splitter, 1)
+
         # ============================================================
         # ЛЕВАЯ КОЛОНКА: Форма редактирования
         # ============================================================
         self.left_widget = QWidget(self)
         self.left_widget.setObjectName('leftWidget')
         self.left_widget.setStyleSheet('QWidget#leftWidget { background-color: transparent; }')
-        self.left_widget.setMinimumWidth(600)
+        self.left_widget.setMinimumWidth(450)
         main_layout = QVBoxLayout(self.left_widget)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
+
+        is_batch_mode = self.batch_total is not None and self.batch_total > 1
+        self.queue_progress_bar = QProgressBar(self.left_widget)
+        self.queue_progress_bar.setObjectName("queueProgressBar")
+        self.queue_progress_bar.setTextVisible(False)
+        self.queue_progress_bar.setFixedHeight(4)
+        self.queue_progress_bar.setStyleSheet(
+            "QProgressBar#queueProgressBar { background-color: #E2E8F0; border: none; "
+            "border-radius: 0px; min-height: 4px; max-height: 4px; } "
+            "QProgressBar#queueProgressBar::chunk { background-color: #2563EB; border-radius: 0px; }"
+        )
+        if is_batch_mode:
+            pos = max(1, min(self.batch_total, int(self.batch_index or 1)))
+            self.queue_progress_bar.setRange(0, self.batch_total)
+            self.queue_progress_bar.setValue(pos)
+            self.queue_progress_bar.show()
+        else:
+            self.queue_progress_bar.hide()
+        main_layout.addWidget(self.queue_progress_bar)
 
         # 1. Шапка окна (фиксированная высота)
         header_widget = QWidget(self.left_widget)
@@ -993,11 +1096,33 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         )
 
         title = QLabel(
-            "Редактирование запроса" if self.request else "Новый запрос",
+            "Редактирование запроса" if self._is_existing_saved_request() else "Новый запрос",
             header_widget,
         )
         title.setObjectName("dialogTitle")
         title_row.addWidget(title)
+
+        self.queue_badge = QLabel(header_widget)
+        self.queue_badge.setObjectName("queueBadge")
+        self.queue_badge.setFixedHeight(24)
+        self.queue_badge.setStyleSheet("""
+            QLabel#queueBadge {
+                background-color: #EFF6FF;
+                color: #1D4ED8;
+                border: 1px solid #BFDBFE;
+                font-size: 11px;
+                font-weight: 700;
+                padding: 0px 10px;
+                border-radius: 6px;
+            }
+        """)
+        if is_batch_mode:
+            pos = max(1, min(self.batch_total, int(self.batch_index or 1)))
+            self.queue_badge.setText(f"Документ {pos} из {self.batch_total}")
+            self.queue_badge.show()
+            title_row.addWidget(self.queue_badge)
+        else:
+            self.queue_badge.hide()
 
         if self.request and getattr(self.request, "id", None):
             id_badge = QLabel(f"#{self.request.id}", header_widget)
@@ -1106,13 +1231,6 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
 
             header_layout.addWidget(banner)
 
-        # "Распознавание" скрыто в режиме редактирования уже сохранённого запроса
-        if not self.request:
-            self._build_parser_review_bar(header_layout, header_widget)
-        elif getattr(self.request, "id", None) is None:
-            self._build_parser_review_bar(header_layout, header_widget)
-
-
         main_layout.addWidget(header_widget)
 
         # 2. Форма с карточками (ScrollArea)
@@ -1125,13 +1243,20 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
 
         def create_field(label_text, widget, parent=None, field_key: str | None = None):
             box = QWidget(parent)
+            box.setMinimumWidth(0)
             layout = QVBoxLayout(box)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(6)
             layout.setAlignment(Qt.AlignmentFlag.AlignTop)
+            label_row = QHBoxLayout()
+            label_row.setContentsMargins(0, 0, 0, 0)
+            label_row.setSpacing(6)
             lbl = QLabel(label_text, box)
             lbl.setObjectName("fieldLabel")
-            layout.addWidget(lbl)
+            label_row.addWidget(lbl)
+            label_row.addStretch(1)
+            label_row.addWidget(self._create_field_warning_badge(widget, box))
+            layout.addLayout(label_row)
             layout.addWidget(widget)
             if field_key:
                 self._build_field_alternatives_row(field_key, layout, box)
@@ -1193,6 +1318,8 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
                 )
             elif hasattr(w, "dateChanged"):
                 w.dateChanged.connect(lambda _, widget=w: mark_dirty(widget))
+            if hasattr(w, "editor") and hasattr(w.editor, "textChanged"):
+                w.editor.textChanged.connect(lambda _, widget=w: mark_dirty(widget))
 
         def sync_completed_date(status_text: str):
             completed = status_text == "Исполнен"
@@ -1212,8 +1339,14 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         self.request_subject.setMaximumHeight(190)
         self.note.setMinimumHeight(80)
         self.note.setMaximumHeight(110)
-        for w in (self.request_subject, self.note):
-            w.textChanged.connect(lambda widget=w: mark_dirty(widget))
+        self._apply_subject_line_height(apply_all=True)
+
+        def on_subject_text_changed():
+            self._apply_subject_line_height(apply_all=False)
+            mark_dirty(self.request_subject)
+
+        self.request_subject.textChanged.connect(on_subject_text_changed)
+        self.note.textChanged.connect(lambda: mark_dirty(self.note))
 
         # --- Карточка 1: Регистрация ---
         card1 = QFrame(self.form_container)
@@ -1280,7 +1413,7 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         row2_1 = QHBoxLayout()
         row2_1.setSpacing(14)
         row2_1.addWidget(
-            create_field("Отдел", self.from_department, card2, "from_department"), 1
+            create_field("Отдел", self.from_department, card2, "from_department"), 2
         )
         row2_1.addWidget(
             create_field("Должность", self.from_position, card2, "from_position"), 1
@@ -1431,32 +1564,63 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         footer_layout.setContentsMargins(30, 13, 30, 13)
         footer_layout.setSpacing(12)
 
-        btn_del = QPushButton("Удалить запрос", footer_widget)
-        btn_del.setObjectName("btnDanger")
-        btn_del.clicked.connect(self.delete_request)
+        is_saved_db_record = self._is_existing_saved_request()
+        is_queue_mode = bool(
+            self.has_more_in_queue
+            or (self.batch_total is not None and self.batch_total > 1)
+        )
+
+        self.btn_delete = None
+        self.btn_stop_queue = None
+
+        if is_saved_db_record:
+            btn_del = QPushButton("Удалить запрос", footer_widget)
+            btn_del.setObjectName("btnDanger")
+            btn_del.setFixedHeight(40)
+            btn_del.clicked.connect(self.delete_request)
+            self.btn_delete = btn_del
+            footer_layout.addWidget(btn_del)
+        elif self.has_more_in_queue:
+            btn_stop = QPushButton("Остановить очередь", footer_widget)
+            btn_stop.setObjectName("btnStopQueue")
+            btn_stop.setFixedHeight(40)
+            btn_stop.setStyleSheet(
+                "QPushButton#btnStopQueue { background-color: #FFF7ED; color: #C2410C; "
+                "border: 1px solid #FDBA74; border-radius: 9px; padding: 0 14px; font-weight: 650; } "
+                "QPushButton#btnStopQueue:hover { background-color: #FFEDD5; border-color: #FB923C; }"
+            )
+            btn_stop.clicked.connect(self.stop_queue)
+            self.btn_stop_queue = btn_stop
+            footer_layout.addWidget(btn_stop)
+
+        footer_layout.addStretch()
+
+        cancel_label = "Отмена" if is_saved_db_record else (
+            "Пропустить" if is_queue_mode else "Отменить"
+        )
+        btn_cancel = QPushButton(cancel_label, footer_widget)
+        btn_cancel.setObjectName("btnSecondary")
+        btn_cancel.setFixedHeight(40)
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_cancel = btn_cancel
 
         btn_save = QPushButton("Сохранить", footer_widget)
         btn_save.setObjectName("btnPrimary")
+        btn_save.setFixedHeight(40)
         btn_save.clicked.connect(self.validate_and_accept)
+        self.btn_save = btn_save
 
-        for btn in (btn_del, btn_save):
-            btn.setFixedHeight(40)
-
-        footer_layout.addWidget(btn_del)
-        footer_layout.addStretch()
+        footer_layout.addWidget(btn_cancel)
         footer_layout.addWidget(btn_save)
 
-        if self.request is None:
-            btn_del.hide()
-
         main_layout.addWidget(footer_widget)
-        root_h_layout.addWidget(self.left_widget, 1)
+        self.content_splitter.addWidget(self.left_widget)
 
         # ============================================================
         # ПРАВАЯ КОЛОНКА: Встроенный просмотрщик PDF
         # ============================================================
         self.pdf_container = QFrame(self)
-        self.pdf_container.setMinimumWidth(500)
+        self.pdf_container.setMinimumWidth(350)
         self.pdf_container.setStyleSheet("""
             QFrame {
                 background-color: #F4F7FB;
@@ -1492,8 +1656,10 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         """
 
         # Пагинация
-        self.btn_prev_page = QPushButton("<", self.pdf_container)
-        self.btn_prev_page.setFixedSize(26, 28)
+        self.btn_prev_page = QPushButton(self.pdf_container)
+        self.btn_prev_page.setIcon(svg_icon("prev_page", "#334155", 15))
+        self.btn_prev_page.setIconSize(QSize(15, 15))
+        self.btn_prev_page.setFixedSize(28, 28)
         self.btn_prev_page.setStyleSheet(btn_style)
         self.btn_prev_page.setToolTip("Предыдущая страница")
         self.btn_prev_page.clicked.connect(self.prev_pdf_page)
@@ -1505,8 +1671,10 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
             "color: #475569; font-size: 11px; font-weight: 600;"
         )
 
-        self.btn_next_page = QPushButton(">", self.pdf_container)
-        self.btn_next_page.setFixedSize(26, 28)
+        self.btn_next_page = QPushButton(self.pdf_container)
+        self.btn_next_page.setIcon(svg_icon("next_page", "#334155", 15))
+        self.btn_next_page.setIconSize(QSize(15, 15))
+        self.btn_next_page.setFixedSize(28, 28)
         self.btn_next_page.setStyleSheet(btn_style)
         self.btn_next_page.setToolTip("Следующая страница")
         self.btn_next_page.clicked.connect(self.next_pdf_page)
@@ -1516,7 +1684,9 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         sep.setStyleSheet("color: #CBD5E1; margin: 4px 2px;")
 
         # Зум-контролы
-        self.btn_zoom_out = QPushButton("-", self.pdf_container)
+        self.btn_zoom_out = QPushButton(self.pdf_container)
+        self.btn_zoom_out.setIcon(svg_icon("zoom_out", "#334155", 15))
+        self.btn_zoom_out.setIconSize(QSize(15, 15))
         self.btn_zoom_out.setFixedSize(30, 30)
         self.btn_zoom_out.setStyleSheet(btn_style)
         self.btn_zoom_out.setToolTip("Уменьшить")
@@ -1529,31 +1699,43 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
             "color: #475569; font-size: 11px; font-weight: 600;"
         )
 
-        self.btn_zoom_in = QPushButton("+", self.pdf_container)
+        self.btn_zoom_in = QPushButton(self.pdf_container)
+        self.btn_zoom_in.setIcon(svg_icon("zoom_in", "#334155", 15))
+        self.btn_zoom_in.setIconSize(QSize(15, 15))
         self.btn_zoom_in.setFixedSize(30, 30)
         self.btn_zoom_in.setStyleSheet(btn_style)
         self.btn_zoom_in.setToolTip("Увеличить")
         self.btn_zoom_in.clicked.connect(self.zoom_in_pdf)
 
-        self.btn_fit_w = QPushButton("↔", self.pdf_container)
+        self.btn_fit_w = QPushButton(self.pdf_container)
+        self.btn_fit_w.setIcon(svg_icon("fit_width", "#334155", 15))
+        self.btn_fit_w.setIconSize(QSize(15, 15))
         self.btn_fit_w.setFixedSize(30, 30)
         self.btn_fit_w.setStyleSheet(btn_style)
         self.btn_fit_w.setToolTip("По ширине окна")
         self.btn_fit_w.clicked.connect(self.zoom_fit_width)
 
-        self.btn_fit_page = QPushButton("⊡", self.pdf_container)
+        self.btn_fit_page = QPushButton(self.pdf_container)
+        self.btn_fit_page.setIcon(svg_icon("fit_page", "#334155", 15))
+        self.btn_fit_page.setIconSize(QSize(15, 15))
         self.btn_fit_page.setFixedSize(30, 30)
         self.btn_fit_page.setStyleSheet(btn_style)
         self.btn_fit_page.setToolTip("Вся страница целиком")
         self.btn_fit_page.clicked.connect(self.zoom_fit_page)
 
-        self.btn_ext = QPushButton("↗", self.pdf_container)
+        self.btn_ext = QPushButton(self.pdf_container)
+        self.btn_ext.setIcon(svg_icon("external", "#334155", 15))
+        self.btn_ext.setIconSize(QSize(15, 15))
         self.btn_ext.setFixedSize(30, 30)
         self.btn_ext.setStyleSheet(btn_style)
         self.btn_ext.setToolTip("Открыть во внешней программе")
         self.btn_ext.clicked.connect(self.open_external_pdf)
 
-        self.btn_close_pdf = QPushButton("×", self.pdf_container)
+        self.btn_close_pdf = QPushButton(self.pdf_container)
+        self.btn_close_pdf.setIcon(svg_icon("close", "#64748B", 15))
+        self.btn_close_pdf.setIconSize(QSize(15, 15))
+        self.btn_close_pdf.setFixedSize(30, 30)
+        self.btn_close_pdf.setToolTip("Закрыть панель PDF")
         self.btn_close_pdf.setFixedSize(30, 30)
         self.btn_close_pdf.setStyleSheet("""
             QPushButton {
@@ -1607,7 +1789,9 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         pdf_box.addWidget(self.pdf_view, 1)
 
         self.pdf_container.hide()
-        root_h_layout.addWidget(self.pdf_container, 1)
+        self.content_splitter.addWidget(self.pdf_container)
+        self.content_splitter.setStretchFactor(0, 1)
+        self.content_splitter.setStretchFactor(1, 1)
 
         self._widget_to_review_field = {
             self.received_date: "received_date",

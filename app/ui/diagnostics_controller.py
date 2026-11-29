@@ -4,16 +4,34 @@ import logging
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app import __version__
-from app.diagnostics_service import DiagnosticsService
+from app.diagnostics_service import DiagnosticResult, DiagnosticsService
+from app.parser_cache import ParserCache
 from app.update_service import UpdateService
 from app.ui.diagnostics_dialog import DiagnosticsDialog
 
 logger = logging.getLogger(__name__)
+
+
+class _IntegrityCheckWorker(QThread):
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, runner: Callable[[], DiagnosticResult], parent=None):
+        super().__init__(parent)
+        self._runner = runner
+
+    def run(self) -> None:
+        try:
+            result = self._runner()
+        except Exception as error:
+            self.failed.emit(str(error))
+            return
+        self.completed.emit(result)
 
 
 class DiagnosticsController:
@@ -25,11 +43,14 @@ class DiagnosticsController:
         logs_dir: str | Path,
         toast: Callable[[str, str, str], None],
         settings_page_provider: Callable[[], object | None],
+        ocr_busy_checker: Callable[[], bool] | None = None,
     ) -> None:
         self.service = service
         self.logs_dir = Path(logs_dir)
         self.toast = toast
         self.settings_page_provider = settings_page_provider
+        self.ocr_busy_checker = ocr_busy_checker
+        self._integrity_worker: _IntegrityCheckWorker | None = None
 
     def _set_message(self, message: str, ok: bool) -> None:
         page = self.settings_page_provider()
@@ -42,6 +63,7 @@ class DiagnosticsController:
         dialog = DiagnosticsDialog(self.service, parent=page)
         dialog.check_requested.connect(self.check_state)
         dialog.check_requested.connect(dialog.refresh)
+        dialog.integrity_check_requested.connect(lambda: self.verify_data_integrity(dialog))
         dialog.package_requested.connect(self.create_package)
         dialog.open_logs_requested.connect(self.open_logs_folder)
         dialog.open_data_requested.connect(self.open_data_folder)
@@ -52,13 +74,80 @@ class DiagnosticsController:
         try:
             dialog.exec()
         finally:
+            self._stop_integrity_worker()
             dialog.deleteLater()
+
+    def _stop_integrity_worker(self) -> None:
+        worker = self._integrity_worker
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    worker.wait(5000)
+            except RuntimeError:
+                pass
+            self._integrity_worker = None
+
+    def verify_data_integrity(self, dialog: DiagnosticsDialog | None = None) -> None:
+        if self._integrity_worker is not None:
+            try:
+                if self._integrity_worker.isRunning():
+                    return
+            except RuntimeError:
+                self._integrity_worker = None
+        if dialog is not None and hasattr(dialog, "set_integrity_busy"):
+            dialog.set_integrity_busy(True)
+
+        worker = _IntegrityCheckWorker(self.service.verify_data_integrity, parent=dialog)
+        self._integrity_worker = worker
+
+        def _cleanup() -> None:
+            if self._integrity_worker is worker:
+                self._integrity_worker = None
+            if dialog is not None:
+                try:
+                    if hasattr(dialog, "set_integrity_busy"):
+                        dialog.set_integrity_busy(False)
+                except RuntimeError:
+                    pass
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+
+        def _on_completed(result: DiagnosticResult) -> None:
+            _cleanup()
+            self._set_message(result.summary, result.ok)
+            self.toast("Проверка целостности", result.summary, "success" if result.ok else "warning")
+            parent_widget = dialog if dialog is not None else self.settings_page_provider()
+            report_body = result.details or result.summary
+            try:
+                if result.ok:
+                    QMessageBox.information(parent_widget, "Целостность данных", report_body)
+                else:
+                    QMessageBox.warning(parent_widget, "Целостность данных", report_body)
+            except Exception:
+                logger.debug("Не удалось показать отчёт целостности", exc_info=True)
+
+        def _on_failed(message: str) -> None:
+            _cleanup()
+            err_msg = f"Не удалось проверить целостность данных: {message}"
+            self._set_message(err_msg, False)
+            self.toast("Проверка целостности", err_msg, "warning")
+            parent_widget = dialog if dialog is not None else self.settings_page_provider()
+            try:
+                QMessageBox.warning(parent_widget, "Целостность данных", err_msg)
+            except Exception:
+                pass
+
+        worker.completed.connect(_on_completed)
+        worker.failed.connect(_on_failed)
+        worker.start()
 
     def rebuild_search_index(self) -> None:
         try:
             result = self.service.rebuild_search_index()
             self._set_message(result.summary, result.ok)
-            self.toast("Полнотекстовый поиск", result.summary, "success")
+            self.toast("Полнотекстовый поиск", result.summary, "success" if result.ok else "warning")
         except Exception as error:
             logger.exception("Не удалось перестроить поисковый индекс")
             self.toast("Полнотекстовый поиск", f"Ошибка: {error}", "warning")
@@ -126,6 +215,33 @@ class DiagnosticsController:
                 f"Не удалось запустить тест: {error}",
                 "warning",
             )
+
+    def clear_ocr_cache(self) -> None:
+        if callable(self.ocr_busy_checker) and self.ocr_busy_checker():
+            notice = "Дождитесь завершения распознавания перед очисткой кэша"
+            self._set_message(notice, False)
+            self.toast("Кэш распознавания", notice, "info")
+            return
+        page = self.settings_page_provider()
+        confirm = QMessageBox.question(
+            page,
+            "Очистка кэша распознавания",
+            "Удалить сохранённый локальный кэш OCR и разбора?\n\n"
+            "Документы и записи в реестре не изменятся; при следующем повторном импорте тех же PDF распознавание выполнится заново.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if confirm != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            cache_dir = Path(self.service.paths.data) / "parser_cache"
+            removed = ParserCache(cache_dir).clear()
+            message = f"Очищено файлов кэша: {removed}."
+            self._set_message(message, True)
+            self.toast("Кэш распознавания", message, "success" if removed else "info")
+        except Exception as error:
+            logger.exception("Не удалось очистить кэш распознавания")
+            self.toast("Кэш распознавания", f"Ошибка очистки: {error}", "warning")
 
     def copy_info(self) -> None:
         try:

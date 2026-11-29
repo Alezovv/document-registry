@@ -1,8 +1,8 @@
 ﻿param(
     [string]$Python = "python",
-    [string]$Version = "1.30.2",
+    [string]$Version = "1.31.0",
     [string]$PublishTo = "",
-    [string]$ReleaseNotes = "DocumentRegistry 1.30.2: Исправление жизненного цикла окон при закрытии, безопасный откат и восстановление БД, ускорение парсера, защита от formula injection и zip-бомб.",
+    [string]$ReleaseNotes = "DocumentRegistry 1.31.0: ускорение OCR в DirectOnnx, тёплые ONNX-сессии, Watch Folder prefetch, остановка очереди из карточки, вкладка «Заметки», адаптивная таблица и ускорение вкладки «История».",
     [string]$PackageFileId = "",
     [switch]$PublishExisting,
     [switch]$ManifestOnly
@@ -41,18 +41,44 @@ if ($SchemaSource -notmatch 'CURRENT_SCHEMA_VERSION\s*=\s*(\d+)') {
 $DatabaseSchema = [int]$Matches[1]
 
 $DriveManifestFileId = ""
+$DriveFolderUrl = ""
 $LocalConfigFile = Join-Path $Root "app\update_config_local.py"
 $UpdateConfigFile = Join-Path $Root "app\update_config.py"
-if (Test-Path -LiteralPath $LocalConfigFile -PathType Leaf) {
-    $LocalSource = Get-Content -LiteralPath $LocalConfigFile -Raw
-    if ($LocalSource -match 'UPDATE_MANIFEST_FILE_ID\s*=\s*["'']([^"'']+)["'']') {
-        $DriveManifestFileId = [string]$Matches[1]
+try {
+    $PrevPythonPath = $env:PYTHONPATH
+    $env:PYTHONPATH = $Root
+    try {
+        $PyConfigOutput = & $Python -c "import json; from app.update_config import UPDATE_DRIVE_FOLDER_URL, UPDATE_MANIFEST_FILE_ID; print(json.dumps({'url': str(UPDATE_DRIVE_FOLDER_URL or ''), 'manifest_id': str(UPDATE_MANIFEST_FILE_ID or '')}))" 2>$null
+    }
+    finally {
+        $env:PYTHONPATH = $PrevPythonPath
+    }
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($PyConfigOutput | Out-String))) {
+        $PyConfig = (($PyConfigOutput | Out-String).Trim()) | ConvertFrom-Json
+        $DriveFolderUrl = [string]$PyConfig.url
+        $DriveManifestFileId = [string]$PyConfig.manifest_id
     }
 }
-if ([string]::IsNullOrWhiteSpace($DriveManifestFileId) -and (Test-Path -LiteralPath $UpdateConfigFile -PathType Leaf)) {
-    $ConfigSource = Get-Content -LiteralPath $UpdateConfigFile -Raw
-    if ($ConfigSource -match 'UPDATE_MANIFEST_FILE_ID\s*=\s*["'']([^"'']+)["'']') {
-        $DriveManifestFileId = [string]$Matches[1]
+catch {
+}
+
+if ([string]::IsNullOrWhiteSpace($DriveManifestFileId) -or [string]::IsNullOrWhiteSpace($DriveFolderUrl)) {
+    foreach ($ConfigPath in @($LocalConfigFile, $UpdateConfigFile)) {
+        if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+            continue
+        }
+        $ConfigSource = Get-Content -LiteralPath $ConfigPath -Raw
+        if ([string]::IsNullOrWhiteSpace($DriveManifestFileId) -and $ConfigSource -match 'UPDATE_MANIFEST_FILE_ID\s*=\s*["'']([^"'']+)["'']') {
+            $DriveManifestFileId = [string]$Matches[1]
+        }
+        if ([string]::IsNullOrWhiteSpace($DriveFolderUrl)) {
+            if ($ConfigSource -match 'UPDATE_DRIVE_FOLDER_URL\s*=\s*["'']([^"'']+)["'']') {
+                $DriveFolderUrl = [string]$Matches[1]
+            }
+            elseif ($ConfigSource -match 'UPDATE_DRIVE_FOLDER_ID\s*=\s*["'']([^"'']+)["'']') {
+                $DriveFolderUrl = "https://drive.google.com/drive/folders/$([string]$Matches[1])?usp=sharing"
+            }
+        }
     }
 }
 
@@ -452,7 +478,7 @@ function New-ReleaseZipWithRetry(
 }
 
 function Assert-PortableRuntimeClean([string]$PortableSource) {
-    $ForbiddenDirs = @("tests", "tools", "gold", "gold_dataset")
+    $ForbiddenDirs = @("tests", "tools", "gold", "gold_dataset", "benchmarks")
     foreach ($Name in $ForbiddenDirs) {
         $Candidate = Join-Path $PortableSource $Name
         if (Test-Path -LiteralPath $Candidate) {
@@ -460,7 +486,29 @@ function Assert-PortableRuntimeClean([string]$PortableSource) {
         }
     }
 
-    $ForbiddenPatterns = @("*gold_dataset*.json", "*gold_regression*.json", "*test_*.py")
+    $InternalDir = Join-Path $PortableSource "_internal"
+    if (Test-Path -LiteralPath $InternalDir -PathType Container) {
+        foreach ($UnusedPkg in @("paddle", "paddleocr", "paddlex", "shapely")) {
+            $LeakedPkg = Join-Path $InternalDir $UnusedPkg
+            if (Test-Path -LiteralPath $LeakedPkg) {
+                throw "Unused heavy package leaked into frozen _internal: $LeakedPkg"
+            }
+        }
+    }
+
+    $ForbiddenPatterns = @(
+        "*gold_dataset*.json",
+        "*gold_regression*.json",
+        "*test_*.py",
+        "profile_*.py",
+        "diagnose_*.py",
+        "verify_*.py",
+        "run_real_profile.py",
+        "*direct_onnx_audit*",
+        "*direct_onnx_tuning*",
+        "*stage0*.json",
+        "*stage0*.md"
+    )
     foreach ($Pattern in $ForbiddenPatterns) {
         $Hit = Get-ChildItem -LiteralPath $PortableSource -Recurse -File -Filter $Pattern -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($null -ne $Hit) {
@@ -495,6 +543,10 @@ function Publish-UpdatePackage(
         Copy-Item (Join-Path $PortableSource "DocumentRegistry.exe") (Join-Path $Payload "DocumentRegistry.exe") -Force
         Copy-Item (Join-Path $PortableSource "_internal") (Join-Path $Payload "_internal") -Recurse -Force
         Copy-Item (Join-Path $PortableSource "updater\DocumentRegistryUpdater.exe") (Join-Path $PayloadUpdater "DocumentRegistryUpdater.exe") -Force
+        $RepairCmdInPortable = Join-Path $PortableSource "Восстановить_программу.cmd"
+        if (Test-Path -LiteralPath $RepairCmdInPortable -PathType Leaf) {
+            Copy-Item $RepairCmdInPortable (Join-Path $Payload "Восстановить_программу.cmd") -Force
+        }
 
         # Clean any byte-compiled artifacts from update payload
         Get-ChildItem -LiteralPath $Payload -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -609,7 +661,9 @@ Require-File $SpecFile "PyInstaller spec"
 Require-File (Join-Path $Root "assets\app_icon.ico") "Windows application icon"
 Require-File (Join-Path $Root "assets\app_icon.png") "application icon"
 Require-File (Join-Path $Root "models\paddle\official_models\PP-OCRv5_mobile_det_onnx\inference.onnx") "OCR detection model"
+Require-File (Join-Path $Root "models\paddle\official_models\PP-OCRv5_mobile_det_onnx\inference.yml") "OCR detection model config (inference.yml)"
 Require-File (Join-Path $Root "models\paddle\official_models\eslav_PP-OCRv5_mobile_rec_onnx\inference.onnx") "OCR recognition model"
+Require-File (Join-Path $Root "models\paddle\official_models\eslav_PP-OCRv5_mobile_rec_onnx\inference.yml") "OCR recognition model config (inference.yml)"
 
 Write-Host "[1/7] Verifying project..."
 Push-Location $Root
@@ -661,11 +715,24 @@ Require-File (Join-Path $PortableDir "DocumentRegistry.exe") "frozen executable"
 Require-File $UpdaterBuildExe "frozen updater"
 
 $ModelSource = Join-Path $Root "models"
-Copy-Item $ModelSource (Join-Path $PortableDir "models") -Recurse -Force
+$TargetModelsDir = Join-Path $PortableDir "models"
+Copy-Item $ModelSource $TargetModelsDir -Recurse -Force
+Get-ChildItem -Path $TargetModelsDir -Recurse -Force -ErrorAction SilentlyContinue | Where-Object {
+    ($_.PSIsContainer -and $_.Name -in @(".cache", "func_ret", "locks", "temp")) -or
+    (-not $_.PSIsContainer -and ($_.Name -eq ".gitattributes" -or $_.Name -like "README*" -or $_.Extension -eq ".tmp"))
+} | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 
 $UpdaterDir = Join-Path $PortableDir "updater"
 New-Item -ItemType Directory -Path $UpdaterDir -Force | Out-Null
 Copy-Item $UpdaterBuildExe (Join-Path $UpdaterDir "DocumentRegistryUpdater.exe") -Force
+
+$RepairCmdTemplate = Join-Path $PackagingDir "Восстановить_программу.cmd"
+if (Test-Path -LiteralPath $RepairCmdTemplate -PathType Leaf) {
+    $RepairContent = [System.IO.File]::ReadAllText($RepairCmdTemplate, [System.Text.UTF8Encoding]::new($false))
+    $RepairContent = $RepairContent.Replace("__UPDATE_DRIVE_FOLDER_URL__", $DriveFolderUrl)
+    $RepairContent = $RepairContent -replace "`r?`n", "`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $PortableDir "Восстановить_программу.cmd"), $RepairContent, [System.Text.UTF8Encoding]::new($false))
+}
 
 New-Item -ItemType Directory -Path (Join-Path $PortableDir "data") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $PortableDir "logs") -Force | Out-Null

@@ -3,6 +3,7 @@ import json
 import re
 import logging
 from pathlib import Path
+from collections.abc import Iterable
 from contextlib import contextmanager
 from functools import lru_cache
 from typing import Any
@@ -110,7 +111,7 @@ class Database:
         conn.create_function("CASEFOLD_ANY_LIKE", -1, _casefold_any_like, deterministic=True)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA busy_timeout = 10000")
-        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA synchronous = FULL")
         conn.execute("PRAGMA temp_store = FILE")
         # Keep SQLite cache bounded for long desktop sessions; OCR is the heavy
         # component and should get the available memory instead of per-query temp pages.
@@ -205,7 +206,11 @@ class Database:
 
     def _upgrade_schema(self):
         """Upgrade the SQLite schema through the versioned migration framework."""
-        migrate_database(self.db_path, target_schema=self.SCHEMA_VERSION)
+        migrate_database(
+            self.db_path,
+            target_schema=self.SCHEMA_VERSION,
+            backups_dir=self.base_dir / "backups",
+        )
 
     def _ensure_history_table(self, conn):
         conn.execute(
@@ -1250,10 +1255,14 @@ class Database:
 
             changes = []
             for field, title in field_names.items():
-                old_value = str(old_values.get(field) or "")
-                new_value = str(new_values[field])
-                if old_value == new_value:
-                    continue
+                if field == "is_pinned":
+                    if bool(old_values.get(field, 0)) == bool(new_values[field]):
+                        continue
+                else:
+                    old_value = str(old_values.get(field) or "")
+                    new_value = str(new_values[field])
+                    if old_value == new_value:
+                        continue
 
                 if field == "source_document":
                     old_display = portable_basename(old_value) if old_value else "нет"
@@ -1415,6 +1424,8 @@ class Database:
         source_document = snapshot_data.get("source_document", "")
         if source_document_override is not _UNSET:
             source_document = source_document_override or ""
+        decoded_source_document = self.decode_source_document(source_document)
+        has_source_document = bool(str(decoded_source_document or "").strip())
 
         existing = self.get_request(target_id)
         restored_request = Request(
@@ -1429,10 +1440,10 @@ class Database:
             request_subject=snapshot_data.get("request_subject", ""),
             note=snapshot_data.get("note", ""),
             status=snapshot_data.get("status", "Новый"),
-            source_document=self.decode_source_document(source_document),
+            source_document=decoded_source_document,
             is_pinned=bool(snapshot_data.get("is_pinned", 0)),
-            source_sha256=str(snapshot_data.get("source_sha256", "") or ""),
-            source_size_bytes=int(snapshot_data.get("source_size_bytes", 0) or 0),
+            source_sha256=str(snapshot_data.get("source_sha256", "") or "") if has_source_document else "",
+            source_size_bytes=int(snapshot_data.get("source_size_bytes", 0) or 0) if has_source_document else 0,
         )
 
         if existing is None:
@@ -1842,7 +1853,7 @@ class Database:
                     # OCR text, so the fallback remains functionally complete.
                     pass
 
-            like_value = f"%{text}%"
+            like_value = f"%{text.casefold()}%"
             dup_or = ""
             if dup_ids:
                 dup_or = " OR r.id IN (" + ",".join(str(d) for d in dup_ids) + ")"
@@ -1852,16 +1863,17 @@ class Database:
                 FROM requests r
                 LEFT JOIN request_search_content s ON s.request_id = r.id
                 WHERE CAST(r.id AS TEXT) LIKE ?
-                    OR r.received_date LIKE ? OR r.due_date LIKE ? OR r.completed_date LIKE ?
-                    OR r.from_department LIKE ? OR r.from_position LIKE ?
-                    OR r.from_person LIKE ? OR r.to_person LIKE ?
-                    OR r.request_subject LIKE ? OR r.note LIKE ? OR r.status LIKE ?
-                    OR s.ocr_text LIKE ?
+                    OR CASEFOLD_ANY_LIKE(?,
+                        r.received_date, r.due_date, r.completed_date,
+                        r.from_department, r.from_position,
+                        r.from_person, r.to_person,
+                        r.request_subject, r.note, r.status,
+                        COALESCE(s.ocr_text, ''))
                     {dup_or}
                 ORDER BY r.is_pinned DESC, r.id DESC
                 LIMIT ?
                 """,
-                (like_value,) * 12 + (safe_limit,),
+                (like_value, like_value, safe_limit),
             ).fetchall()
             return [int(row["request_id"]) for row in rows]
 
@@ -1897,6 +1909,35 @@ class Database:
                 tuple(params),
             ).fetchone()
         return None if row is None else self._row_to_request(row)
+
+    def find_existing_fingerprints(self, sha256_list: Iterable[str]) -> set[str]:
+        """Return subset of hashes from sha256_list that already exist in requests."""
+        digests: list[str] = []
+        seen: set[str] = set()
+        for raw in sha256_list:
+            digest = str(raw or "").strip().lower()
+            if not digest or digest in seen:
+                continue
+            seen.add(digest)
+            digests.append(digest)
+        if not digests:
+            return set()
+
+        existing: set[str] = set()
+        chunk_size = 500
+        with self._get_connection() as conn:
+            for start in range(0, len(digests), chunk_size):
+                chunk = digests[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT DISTINCT source_sha256 FROM requests WHERE source_sha256 IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for row in rows:
+                    val = str(row["source_sha256"] if isinstance(row, sqlite3.Row) else row[0] or "").strip().lower()
+                    if val:
+                        existing.add(val)
+        return existing
 
     def get_requests_missing_fingerprint(self, *, limit: int | None = None) -> list[Request]:
         sql = (
@@ -2140,6 +2181,16 @@ class Database:
             row = conn.execute("PRAGMA quick_check").fetchone()
         return str(row[0] if row else "unknown")
 
+    def integrity_check(self) -> str:
+        with self._get_connection() as conn:
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+        if not rows:
+            return "unknown"
+        messages = [str(row[0]) for row in rows if row and row[0] is not None]
+        if len(messages) == 1:
+            return messages[0]
+        return "; ".join(messages)
+
     def search_requests(self, field: str, value: str):
         allowed_fields = {
             "id",
@@ -2200,3 +2251,119 @@ class Database:
 
             rows = conn.execute(query, params).fetchall()
             return [self._row_to_request(row) for row in rows]
+
+    @staticmethod
+    def _row_to_note(row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "title": str(row["title"] or ""),
+            "content": str(row["content"] or ""),
+            "is_pinned": bool(row["is_pinned"]),
+            "created_at": str(row["created_at"] or ""),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    def list_notes(self, search: str = "") -> list[dict[str, Any]]:
+        """List standalone notes sorted by pinned state, recency, and id."""
+        query_text = str(search or "").strip()
+        with self._get_connection() as conn:
+            if not query_text:
+                rows = conn.execute(
+                    """
+                    SELECT id, title, content, is_pinned, created_at, updated_at
+                    FROM notes
+                    ORDER BY is_pinned DESC, updated_at DESC, id DESC
+                    """
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, title, content, is_pinned, created_at, updated_at
+                    FROM notes
+                    WHERE INSTR(CASEFOLD(title), CASEFOLD(?)) > 0
+                       OR INSTR(CASEFOLD(content), CASEFOLD(?)) > 0
+                    ORDER BY is_pinned DESC, updated_at DESC, id DESC
+                    """,
+                    (query_text, query_text),
+                ).fetchall()
+        return [self._row_to_note(row) for row in rows]
+
+    def get_note(self, note_id: int) -> dict[str, Any] | None:
+        with self._get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT id, title, content, is_pinned, created_at, updated_at
+                FROM notes
+                WHERE id = ?
+                """,
+                (int(note_id),),
+            ).fetchone()
+        return self._row_to_note(row) if row is not None else None
+
+    def create_note(
+        self,
+        title: str = "",
+        content: str = "",
+        *,
+        is_pinned: bool = False,
+    ) -> dict[str, Any]:
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO notes (title, content, is_pinned)
+                VALUES (?, ?, ?)
+                """,
+                (str(title or ""), str(content or ""), 1 if is_pinned else 0),
+            )
+            note_id = int(cursor.lastrowid)
+        note = self.get_note(note_id)
+        if note is None:
+            raise RuntimeError("Не удалось загрузить созданную заметку")
+        return note
+
+    def update_note(
+        self,
+        note_id: int,
+        *,
+        title: str | None = None,
+        content: str | None = None,
+    ) -> dict[str, Any] | None:
+        assignments: list[str] = []
+        params: list[object] = []
+        if title is not None:
+            assignments.append("title = ?")
+            params.append(str(title))
+        if content is not None:
+            assignments.append("content = ?")
+            params.append(str(content))
+        if not assignments:
+            return self.get_note(note_id)
+        assignments.append("updated_at = CURRENT_TIMESTAMP")
+        params.append(int(note_id))
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                f"UPDATE notes SET {', '.join(assignments)} WHERE id = ?",
+                tuple(params),
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.get_note(note_id)
+
+    def set_note_pinned(self, note_id: int, is_pinned: bool) -> dict[str, Any] | None:
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE notes
+                SET is_pinned = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (1 if is_pinned else 0, int(note_id)),
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.get_note(note_id)
+
+    def delete_note(self, note_id: int) -> bool:
+        with self._get_connection() as conn:
+            cursor = conn.execute("DELETE FROM notes WHERE id = ?", (int(note_id),))
+            return cursor.rowcount > 0

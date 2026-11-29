@@ -100,7 +100,15 @@ class ParserCorrectionMemory:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._lock = threading.RLock()
+        self._cached_key: str | None = None
+        self._cached_canonicals: dict[str, tuple[Counter[str], dict[str, str], list[str]]] = {}
         self._data = self._load()
+        self._invalidate_caches()
+
+    @_synchronized
+    def _invalidate_caches(self) -> None:
+        self._cached_key = None
+        self._cached_canonicals.clear()
 
     @classmethod
     def for_data_dir(cls, data_dir: str | Path) -> "ParserCorrectionMemory":
@@ -261,6 +269,7 @@ class ParserCorrectionMemory:
             changed += 1
 
         if changed:
+            self._invalidate_caches()
             try:
                 self._save()
             except OSError:
@@ -268,29 +277,37 @@ class ParserCorrectionMemory:
         return changed
 
     @_synchronized
-    def canonical_values(self, field: str) -> list[str]:
+    def _get_canonical_index(
+        self, field: str
+    ) -> tuple[Counter[str], dict[str, str], list[str]]:
         if field not in LEARNABLE_FIELDS:
-            return []
+            return Counter(), {}, []
+        cached = self._cached_canonicals.get(field)
+        if cached is not None:
+            return cached
         counts: Counter[str] = Counter()
-        display: dict[str, str] = {}
+        display_by_key: dict[str, str] = {}
         for rule in self._rules(field):
             target = str(rule.get("target", "") or "").strip()
             target_key = _key(target)
             if not target_key:
                 continue
             counts[target_key] += max(1, int(rule.get("count", 1)))
-            display[target_key] = target
-        return [display[key] for key, _ in counts.most_common()]
+            display_by_key[target_key] = target
+        ordered_values = [display_by_key[key] for key, _ in counts.most_common()]
+        entry = (counts, display_by_key, ordered_values)
+        self._cached_canonicals[field] = entry
+        return entry
+
+    @_synchronized
+    def canonical_values(self, field: str) -> list[str]:
+        if field not in LEARNABLE_FIELDS:
+            return []
+        return list(self._get_canonical_index(field)[2])
 
     @_synchronized
     def _canonical_counts(self, field: str) -> Counter[str]:
-        counts: Counter[str] = Counter()
-        for rule in self._rules(field):
-            target = str(rule.get("target", "") or "").strip()
-            target_key = _key(target)
-            if target_key:
-                counts[target_key] += max(1, int(rule.get("count", 1)))
-        return counts
+        return Counter(self._get_canonical_index(field)[0])
 
     @_synchronized
     def _context_support(self, field: str, target_key: str, context: dict[str, Any] | None) -> int:
@@ -319,8 +336,10 @@ class ParserCorrectionMemory:
     @_synchronized
     def cache_key(self) -> str:
         """Stable short fingerprint used to invalidate parser cache after learning."""
-        payload = json.dumps(self._data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+        if self._cached_key is None:
+            payload = json.dumps(self._data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            self._cached_key = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+        return self._cached_key
 
     @_synchronized
     def suggest_correction(
@@ -368,8 +387,7 @@ class ParserCorrectionMemory:
                 "context_support": context_support,
             }
 
-        counts = self._canonical_counts(field)
-        display = {_key(item): item for item in self.canonical_values(field)}
+        counts, display, _ = self._get_canonical_index(field)
         best: dict[str, Any] | None = None
         source_digits = _digits(source)
         for target_key, confirmations in counts.items():
@@ -429,8 +447,7 @@ class ParserCorrectionMemory:
             )
             return str(exact[0].get("target", source) or source).strip()
 
-        counts = self._canonical_counts(field)
-        display = {_key(item): item for item in self.canonical_values(field)}
+        counts, display, _ = self._get_canonical_index(field)
         best_score = 0.94
         best_context = -1
         best = source

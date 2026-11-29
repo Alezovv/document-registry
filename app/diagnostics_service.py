@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -27,6 +29,7 @@ class DiagnosticResult:
     ok: bool
     path: Path | None
     summary: str
+    details: str = ""
 
 
 class DiagnosticsService:
@@ -38,11 +41,13 @@ class DiagnosticsService:
         document_service=None,
         performance_diagnostics: PerformanceDiagnostics | None = None,
         paths: AppPaths | None = None,
+        backup_service=None,
     ) -> None:
         self.database = database
         self.document_service = document_service
         self.performance_diagnostics = performance_diagnostics
         self.paths = ensure_runtime_directories(paths or get_app_paths())
+        self.backup_service = backup_service
 
     def copyable_summary(self) -> str:
         snapshot = self._snapshot()
@@ -56,14 +61,14 @@ class DiagnosticsService:
                 f"Parser: {PARSER_VERSION}",
                 f"OS: {platform.system()} {platform.release()} ({platform.version()})",
                 f"Python: {platform.python_version()}",
-                f"CPU: {snapshot.get('logical_cpus', 'n/a')} logical",
+                f"CPU: {snapshot.get('physical_cores', 'n/a')} physical / {snapshot.get('logical_cpus', 'n/a')} logical",
                 f"RAM: {snapshot.get('total_ram', 'n/a')}",
                 f"App RAM: {snapshot.get('process_ram', 'n/a')}",
                 f"Peak RAM: {snapshot.get('process_peak_ram', 'n/a')}",
                 f"RAM budget: {snapshot.get('memory_budget', 'n/a')}",
                 f"Memory pressure: {snapshot.get('memory_pressure', 'n/a')}",
                 f"Performance mode: {snapshot.get('performance_mode', 'n/a')}",
-                f"OCR threads: {snapshot.get('ocr_threads', 'n/a')}",
+                f"OCR threads: intra={snapshot.get('ocr_threads', 'n/a')}, rec_workers={snapshot.get('ocr_rec_workers', 'n/a')}",
                 f"OCR DPI: {snapshot.get('ocr_dpi', 'n/a')}",
                 f"OCR model: {snapshot.get('ocr_model', 'n/a')}",
                 f"DB schema: {db_info['schema_version']}",
@@ -163,6 +168,159 @@ class DiagnosticsService:
         summary = "Состояние в норме." if ok else "Обнаружены проблемы: " + "; ".join(failed)
         return DiagnosticResult(ok=ok, path=None, summary=summary)
 
+    @staticmethod
+    def _sha256_file_readonly(file_path: Path) -> str:
+        digest = hashlib.sha256()
+        with file_path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest().lower()
+
+    def verify_data_integrity(self) -> DiagnosticResult:
+        """Read-only deep verification of SQLite, linked PDFs (existence, size, SHA-256) and latest backup ZIP."""
+        # 1. SQLite PRAGMA integrity_check
+        try:
+            if hasattr(self.database, "integrity_check"):
+                db_integrity = str(self.database.integrity_check() or "unknown")
+            else:
+                with closing(sqlite3.connect(self.database.db_path, timeout=15.0)) as conn:
+                    conn.execute("PRAGMA query_only = ON")
+                    rows = conn.execute("PRAGMA integrity_check").fetchall()
+                    db_integrity = "; ".join(str(r[0]) for r in rows) if rows else "unknown"
+        except Exception as error:
+            db_integrity = f"ошибка: {error}"
+        db_ok = db_integrity.strip().lower() == "ok"
+
+        # 2. Active requests' attached PDFs (existence, size, SHA-256)
+        checked_pdfs = 0
+        missing_pdfs: list[str] = []
+        size_mismatches: list[str] = []
+        sha_mismatches: list[str] = []
+        try:
+            requests_with_docs = list(self.database.get_requests_with_documents())
+        except Exception as error:
+            requests_with_docs = []
+            missing_pdfs.append(f"Не удалось прочитать список заявок: {error}")
+
+        for req in requests_with_docs:
+            raw_doc = getattr(req, "source_document", "") or ""
+            if not raw_doc:
+                continue
+            checked_pdfs += 1
+            if self.document_service is not None and hasattr(self.document_service, "resolve_document_reference"):
+                resolved = self.document_service.resolve_document_reference(raw_doc)
+            else:
+                candidate = Path(raw_doc)
+                resolved = candidate if candidate.is_file() else None
+            if resolved is None or not resolved.is_file():
+                missing_pdfs.append(f"#{req.id}: {raw_doc}")
+                continue
+            try:
+                actual_size = int(resolved.stat().st_size)
+            except OSError as error:
+                missing_pdfs.append(f"#{req.id}: {resolved.name} ({error})")
+                continue
+            expected_size = int(getattr(req, "source_size_bytes", 0) or 0)
+            if expected_size > 0 and actual_size != expected_size:
+                size_mismatches.append(f"#{req.id}: {resolved.name} (размер {actual_size} != {expected_size})")
+            expected_sha = str(getattr(req, "source_sha256", "") or "").strip().lower()
+            if expected_sha:
+                try:
+                    actual_sha = self._sha256_file_readonly(resolved)
+                    if actual_sha != expected_sha:
+                        sha_mismatches.append(f"#{req.id}: {resolved.name} (SHA-256 не совпадает)")
+                except OSError as error:
+                    sha_mismatches.append(f"#{req.id}: {resolved.name} ({error})")
+
+        # 3. Latest auto-backup ZIP verification
+        backup_path: Path | None = None
+        auto_zip = self.paths.backups / "auto_registry_backup.zip"
+        if auto_zip.is_file():
+            backup_path = auto_zip
+        elif self.paths.backups.is_dir():
+            zips = sorted(
+                (p for p in self.paths.backups.glob("*.zip") if p.is_file() and not p.name.startswith("pre_restore_")),
+                key=lambda p: (p.stat().st_mtime_ns, p.name),
+                reverse=True,
+            )
+            if not zips:
+                zips = sorted(
+                    (p for p in self.paths.backups.glob("*.zip") if p.is_file()),
+                    key=lambda p: (p.stat().st_mtime_ns, p.name),
+                    reverse=True,
+                )
+            if zips:
+                backup_path = zips[0]
+
+        backup_ok: bool | None = None
+        backup_status_line = "не найден"
+        if backup_path is not None:
+            backup_svc = self.backup_service
+            if backup_svc is None and self.document_service is not None:
+                from app.backup_service import BackupService
+                backup_svc = BackupService(self.database, self.document_service)
+            if backup_svc is not None:
+                try:
+                    info = backup_svc.verify_backup(backup_path)
+                    backup_ok = bool(info.get("ok", True))
+                    missing_in_zip = int(info.get("missing_document_count", 0) or 0)
+                    backup_status_line = (
+                        f"OK ({backup_path.name}, документов: {info.get('document_count', 0)}"
+                        + (f", без PDF в архиве: {missing_in_zip}" if missing_in_zip else "")
+                        + ")"
+                    )
+                except Exception as error:
+                    backup_ok = False
+                    backup_status_line = f"ОШИБКА ({backup_path.name}: {error})"
+            else:
+                backup_status_line = f"найден {backup_path.name}, но BackupService недоступен"
+
+        corrupted_pdfs = list(dict.fromkeys(size_mismatches + sha_mismatches))
+        ok = db_ok and not missing_pdfs and not corrupted_pdfs and (backup_ok is not False)
+
+        report_lines = [
+            f"SQLite PRAGMA integrity_check: {db_integrity}",
+            f"Проверено заявок с прикреплённым PDF: {checked_pdfs}",
+            f"Отсутствующие PDF: {len(missing_pdfs)}",
+            f"Повреждённые/изменённые PDF (размер или SHA-256): {len(corrupted_pdfs)}",
+            f"Последний автобэкап: {backup_status_line}",
+        ]
+        if missing_pdfs:
+            report_lines.append("")
+            report_lines.append("Отсутствуют файлы:")
+            for item in missing_pdfs[:15]:
+                report_lines.append(f"  - {item}")
+            if len(missing_pdfs) > 15:
+                report_lines.append(f"  ... и ещё {len(missing_pdfs) - 15}")
+        if corrupted_pdfs:
+            report_lines.append("")
+            report_lines.append("Несоответствия размера/SHA-256:")
+            for item in corrupted_pdfs[:15]:
+                report_lines.append(f"  - {item}")
+            if len(corrupted_pdfs) > 15:
+                report_lines.append(f"  ... и ещё {len(corrupted_pdfs) - 15}")
+
+        if ok:
+            summary = f"Целостность данных подтверждена (БД: ok, PDF: {checked_pdfs}/{checked_pdfs})."
+        else:
+            problems: list[str] = []
+            if not db_ok:
+                problems.append(f"БД: {db_integrity}")
+            if missing_pdfs:
+                problems.append(f"отсутствует PDF: {len(missing_pdfs)}")
+            if corrupted_pdfs:
+                problems.append(f"изменено/повреждено PDF: {len(corrupted_pdfs)}")
+            if backup_ok is False:
+                problems.append("ошибка проверки автобэкапа")
+            summary = "Обнаружены проблемы целостности: " + ", ".join(problems) + "."
+
+        return DiagnosticResult(
+            ok=ok,
+            path=backup_path,
+            summary=summary,
+            details="\n".join(report_lines),
+        )
+
     def create_package(self, output_dir: str | Path | None = None) -> DiagnosticResult:
         target_dir = Path(output_dir) if output_dir else self.paths.runtime
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -201,6 +359,7 @@ class DiagnosticsService:
             "profile_name": snap.profile_name,
             "performance_mode": snap.performance_mode,
             "logical_cpus": snap.logical_cpus,
+            "physical_cores": snap.physical_cores,
             "total_ram": format_memory(snap.total_ram_bytes),
             "available_ram": format_memory(snap.available_ram_bytes),
             "process_ram": format_memory(snap.process_ram_bytes),
@@ -209,6 +368,7 @@ class DiagnosticsService:
             "memory_pressure": snap.memory_pressure,
             "process_cpu": f"{snap.process_cpu_percent:.1f}%",
             "ocr_threads": snap.ocr_threads,
+            "ocr_rec_workers": snap.ocr_rec_workers,
             "ocr_dpi": f"{snap.ocr_dpi}/{snap.ocr_retry_dpi}",
             "ocr_model": "loaded" if snap.ocr_model_loaded else "not loaded",
             "memory_mode": snap.memory_mode,

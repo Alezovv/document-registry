@@ -32,9 +32,18 @@ class UpdateWindowMixin:
 
         # First check is delayed so application startup, DB opening and the
         # registry page are never blocked by a slow or unavailable Internet.
-        QTimer.singleShot(1800, self._show_last_update_result)
-        QTimer.singleShot(3500, self._finalize_pending_updater)
-        QTimer.singleShot(UPDATE_STARTUP_DELAY_MS, self._check_updates_on_startup)
+        self._startup_update_timers: list[QTimer] = []
+        for delay_ms, slot in (
+            (1800, self._show_last_update_result),
+            (3500, self._finalize_pending_updater),
+            (UPDATE_STARTUP_DELAY_MS, self._check_updates_on_startup),
+        ):
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(delay_ms)
+            timer.timeout.connect(slot)
+            timer.start()
+            self._startup_update_timers.append(timer)
 
         # While the program is open, check once an hour. If Windows sleeps for
         # a long time, Qt fires the overdue timer after the event loop resumes.
@@ -59,6 +68,8 @@ class UpdateWindowMixin:
         widget.ocr_check_requested.connect(self.ocr_diagnostics_controller.run)
 
     def _show_last_update_result(self) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         try:
             status = self.update_service.consume_last_install_status()
         except Exception:
@@ -89,18 +100,24 @@ class UpdateWindowMixin:
             )
 
     def _finalize_pending_updater(self) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         try:
             self.update_service.finalize_pending_updater()
         except Exception:
             logger.exception("Не удалось завершить обновление updater")
 
     def _check_updates_on_startup(self) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         try:
             self.update_controller.check(manual=False)
         except Exception:
             logger.exception("Не удалось проверить обновления при запуске")
 
     def _check_updates_periodically(self) -> None:
+        if getattr(self, "_is_closing", False):
+            return
         try:
             self.update_controller.check(manual=False)
         except Exception:

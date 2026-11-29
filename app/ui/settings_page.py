@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 
 from app import __version__
 from app.performance_diagnostics import format_memory
+from app.portable_paths import absolute_without_resolving
 from app.resource_profile import PERFORMANCE_MODE_LABELS, normalize_performance_mode
 from app.update_config import UPDATE_DRIVE_FOLDER_URL
 from app.ui.date_controls import NoWheelComboBox
@@ -40,6 +41,9 @@ class SettingsPage(QWidget):
     diagnostic_package_requested = Signal()
     open_logs_requested = Signal()
     copy_info_requested = Signal()
+    watch_folder_changed = Signal(str)
+    watch_ignored_reset_requested = Signal()
+    clear_ocr_cache_requested = Signal()
 
     def __init__(
         self,
@@ -51,6 +55,8 @@ class SettingsPage(QWidget):
         performance_mode: str = "auto",
         auto_backup_path: str | Path | None = None,
         update_source_dir: str | Path = "",
+        watch_folder_path: str | Path = "",
+        watch_ignored_count: int = 0,
         parent=None,
     ):
         super().__init__(parent)
@@ -60,6 +66,8 @@ class SettingsPage(QWidget):
         self.performance_mode = normalize_performance_mode(performance_mode)
         self.auto_backup_path = Path(auto_backup_path) if auto_backup_path else None
         self.update_source_dir = str(update_source_dir or "").strip()
+        self.watch_folder_path = str(watch_folder_path or "").strip()
+        self._watch_ignored_count = max(0, int(watch_ignored_count or 0))
         self._diagnostic_labels: dict[str, QLabel] = {}
         self._build_ui(Path(documents_dir), confirm_delete, self.update_source_dir)
 
@@ -90,7 +98,7 @@ class SettingsPage(QWidget):
         header = QVBoxLayout()
         header.setSpacing(3)
         title = QLabel("Настройки")
-        title.setStyleSheet("font-size:28px; font-weight:750; color:#0F172A; letter-spacing:-0.35px;")
+        title.setStyleSheet("font-size:26px; font-weight:750; color:#0F172A; letter-spacing:-0.3px;")
         description = QLabel("Хранилище, резервные копии и состояние приложения")
         description.setStyleSheet("color:#64748B; font-size:13px; font-weight:500;")
         header.addWidget(title)
@@ -109,8 +117,9 @@ class SettingsPage(QWidget):
 
         row = QHBoxLayout()
         row.setSpacing(10)
-        self.documents_path = QLineEdit(str(documents_dir.resolve()))
-        self.documents_path.setToolTip(str(documents_dir.resolve()))
+        doc_dir_display = str(absolute_without_resolving(documents_dir))
+        self.documents_path = QLineEdit(doc_dir_display)
+        self.documents_path.setToolTip(doc_dir_display)
         self.documents_path.setMinimumHeight(40)
         browse = QPushButton("Выбрать папку")
         browse.setMinimumHeight(40)
@@ -120,6 +129,46 @@ class SettingsPage(QWidget):
         row.addWidget(browse)
         storage_layout.addLayout(row)
         root.addWidget(storage_card)
+
+        watch_card = create_card()
+        watch_layout = QVBoxLayout(watch_card)
+        watch_layout.setContentsMargins(22, 20, 22, 20)
+        watch_layout.setSpacing(10)
+        watch_title = self._section_title("Папка сканера")
+        watch_description = QLabel(
+            "Папка, из которой программа отслеживает новые PDF-сканы для быстрого импорта."
+        )
+        watch_description.setWordWrap(True)
+        watch_description.setStyleSheet("color:#667085; font-size:12px;")
+        watch_layout.addWidget(watch_title)
+        watch_layout.addWidget(watch_description)
+
+        watch_row = QHBoxLayout()
+        watch_row.setSpacing(10)
+        self.watch_folder_edit = QLineEdit(self.watch_folder_path)
+        self.watch_folder_edit.setReadOnly(True)
+        self.watch_folder_edit.setPlaceholderText("Папка сканера не выбрана")
+        self.watch_folder_edit.setToolTip(self.watch_folder_path)
+        self.watch_folder_edit.setMinimumHeight(40)
+        self.watch_browse_button = QPushButton("Выбрать папку…")
+        self.watch_browse_button.setMinimumHeight(40)
+        self.watch_browse_button.setStyleSheet(self._secondary_button_style())
+        self.watch_browse_button.clicked.connect(self._choose_watch_folder)
+        self.watch_clear_button = QPushButton("Очистить")
+        self.watch_clear_button.setMinimumHeight(40)
+        self.watch_clear_button.setStyleSheet(self._secondary_button_style())
+        self.watch_clear_button.clicked.connect(self._clear_watch_folder)
+        self.reset_watch_ignored_button = QPushButton()
+        self.reset_watch_ignored_button.setMinimumHeight(40)
+        self.reset_watch_ignored_button.setStyleSheet(self._secondary_button_style())
+        self.reset_watch_ignored_button.clicked.connect(self.watch_ignored_reset_requested.emit)
+        watch_row.addWidget(self.watch_folder_edit, 1)
+        watch_row.addWidget(self.watch_browse_button)
+        watch_row.addWidget(self.watch_clear_button)
+        watch_row.addWidget(self.reset_watch_ignored_button)
+        watch_layout.addLayout(watch_row)
+        root.addWidget(watch_card)
+        self.set_watch_ignored_count(self._watch_ignored_count)
 
         backup_card = create_card()
         backup_layout = QVBoxLayout(backup_card)
@@ -235,7 +284,7 @@ class SettingsPage(QWidget):
         ocr_check_row = QHBoxLayout()
         ocr_check_row.setSpacing(10)
         ocr_check_hint = QLabel(
-            "После обновления можно отдельно проверить, что PaddleOCR, его pipeline и внешние модели запускаются корректно."
+            "После обновления можно отдельно проверить, что локальный OCR (ONNX) и внешние модели запускаются корректно."
         )
         ocr_check_hint.setWordWrap(True)
         ocr_check_hint.setStyleSheet("color:#667085; font-size:11px;")
@@ -352,7 +401,7 @@ class SettingsPage(QWidget):
         ocr_layout.setSpacing(12)
         ocr_title = self._section_title("OCR")
         ocr_hint = QLabel(
-            "Используется локальный PaddleOCR. Диагностика не загружает модель принудительно "
+            "Используется локальный OCR (ONNX). Диагностика не загружает модель принудительно "
             "и не меняет выбранный режим производительности."
         )
         ocr_hint.setWordWrap(True)
@@ -372,6 +421,19 @@ class SettingsPage(QWidget):
             ocr_grid.addWidget(tile, 0, index)
             self._diagnostic_labels[key] = value_label
         ocr_layout.addLayout(ocr_grid)
+
+        ocr_cache_row = QHBoxLayout()
+        ocr_cache_row.setSpacing(10)
+        ocr_cache_hint = QLabel("Локальный кэш ускоряет повторную обработку тех же PDF.")
+        ocr_cache_hint.setWordWrap(True)
+        ocr_cache_hint.setStyleSheet("color:#667085; font-size:11px;")
+        self.clear_ocr_cache_button = QPushButton("Очистить кэш распознавания")
+        self.clear_ocr_cache_button.setMinimumHeight(36)
+        self.clear_ocr_cache_button.setStyleSheet(self._secondary_button_style())
+        self.clear_ocr_cache_button.clicked.connect(self.clear_ocr_cache_requested.emit)
+        ocr_cache_row.addWidget(ocr_cache_hint, 1)
+        ocr_cache_row.addWidget(self.clear_ocr_cache_button)
+        ocr_layout.addLayout(ocr_cache_row)
         root.addWidget(ocr_card)
 
         diagnostics_card = create_card()
@@ -536,14 +598,39 @@ class SettingsPage(QWidget):
             self.update_source_path.setText(folder)
             self.update_source_path.setToolTip(folder)
 
+    def _choose_watch_folder(self):
+        start = self.watch_folder_edit.text().strip() or str(Path.home())
+        folder = QFileDialog.getExistingDirectory(
+            self, "Выберите папку сканера", start
+        )
+        if folder:
+            self.watch_folder_path = folder
+            self.watch_folder_edit.setText(folder)
+            self.watch_folder_edit.setToolTip(folder)
+            self.watch_folder_changed.emit(folder)
+
+    def _clear_watch_folder(self):
+        self.watch_folder_path = ""
+        self.watch_folder_edit.clear()
+        self.watch_folder_edit.setToolTip("")
+        self.watch_folder_changed.emit("")
+
+    def set_watch_ignored_count(self, count: int):
+        n = max(0, int(count or 0))
+        self._watch_ignored_count = n
+        self.reset_watch_ignored_button.setText(f"Сбросить скрытые ({n})")
+        self.reset_watch_ignored_button.setVisible(n > 0)
+
     def set_values(
         self,
         documents_dir: str | Path,
         confirm_delete: bool,
         performance_mode: str | None = None,
         update_source_dir: str | Path | None = None,
+        watch_folder_path: str | Path | None = None,
+        watch_ignored_count: int | None = None,
     ):
-        path = str(Path(documents_dir).resolve())
+        path = str(absolute_without_resolving(documents_dir))
         self.documents_path.setText(path)
         self.documents_path.setToolTip(path)
         self.confirm_delete.setChecked(confirm_delete)
@@ -552,6 +639,13 @@ class SettingsPage(QWidget):
             self.update_source_dir = val
             self.update_source_path.setText(val)
             self.update_source_path.setToolTip(val)
+        if watch_folder_path is not None:
+            watch_val = str(watch_folder_path or "").strip()
+            self.watch_folder_path = watch_val
+            self.watch_folder_edit.setText(watch_val)
+            self.watch_folder_edit.setToolTip(watch_val)
+        if watch_ignored_count is not None:
+            self.set_watch_ignored_count(watch_ignored_count)
         if performance_mode is not None:
             self.performance_mode = normalize_performance_mode(performance_mode)
             index = self.performance_mode_combo.findData(self.performance_mode)
@@ -598,7 +692,9 @@ class SettingsPage(QWidget):
         self._diagnostic_labels["profile"].setText(
             f"{snapshot.performance_mode} · {snapshot.profile_name}"
         )
-        self._diagnostic_labels["cpu"].setText(f"{snapshot.logical_cpus} лог. потоков")
+        self._diagnostic_labels["cpu"].setText(
+            f"{snapshot.physical_cores} физ. / {snapshot.logical_cpus} лог."
+        )
         self._diagnostic_labels["system_ram"].setText(system_ram)
         self._diagnostic_labels["app_ram"].setText(format_memory(snapshot.process_ram_bytes))
         self._diagnostic_labels["peak_ram"].setText(format_memory(snapshot.process_peak_ram_bytes))
@@ -607,7 +703,9 @@ class SettingsPage(QWidget):
         )
         self._diagnostic_labels["memory_pressure"].setText(snapshot.memory_pressure)
         self._diagnostic_labels["app_cpu"].setText(f"{snapshot.process_cpu_percent:.1f} %")
-        self._diagnostic_labels["ocr_threads"].setText(str(snapshot.ocr_threads))
+        self._diagnostic_labels["ocr_threads"].setText(
+            f"intra {snapshot.ocr_threads} · rec {snapshot.ocr_rec_workers}"
+        )
         self._diagnostic_labels["ocr_dpi"].setText(
             f"{snapshot.ocr_dpi} / {snapshot.ocr_retry_dpi} DPI"
         )

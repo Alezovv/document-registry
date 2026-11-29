@@ -7,7 +7,12 @@ import time
 from typing import Final
 
 from app.memory_metrics import process_memory_info, system_memory_status
-from app.resource_profile import ResourceProfile, resource_profile_from_environment
+from app.resource_profile import (
+    ResourceProfile,
+    detect_physical_cpu_count,
+    effective_rec_workers,
+    resource_profile_from_environment,
+)
 
 _MIB: Final = 1024 ** 2
 _GIB: Final = 1024 ** 3
@@ -30,6 +35,8 @@ class PerformanceSnapshot:
     ocr_retry_dpi: int
     ocr_model_loaded: bool
     memory_mode: str
+    physical_cores: int = 1
+    ocr_rec_workers: int = 1
 
 
 class PerformanceDiagnostics:
@@ -55,6 +62,8 @@ class PerformanceDiagnostics:
         self._last_cpu = now_cpu
 
         logical_cpus = max(1, self.profile.logical_cpus or (os.cpu_count() or 1))
+        physical_cores = detect_physical_cpu_count(logical_cpus)
+        ocr_rec_workers = effective_rec_workers(physical_cores, self.profile.performance_mode)
         process_cpu = min(100.0, max(0.0, cpu_elapsed / elapsed / logical_cpus * 100.0))
         total_ram, available_ram = system_memory_status()
         proc = process_memory_info()
@@ -81,6 +90,8 @@ class PerformanceDiagnostics:
                 "Экономный ≤1 ГБ" if self.profile.economy_memory_policy
                 else ("Оптимизированный" if self.profile.memory_efficient_ocr else "Быстрый кэш")
             ),
+            physical_cores=physical_cores,
+            ocr_rec_workers=ocr_rec_workers,
         )
 
 

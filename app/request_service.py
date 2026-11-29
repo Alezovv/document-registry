@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import date, datetime, timedelta
 import json
 import logging
+import os
 from pathlib import Path
 
 from app.database import Database
@@ -45,7 +46,14 @@ class RequestService:
     @staticmethod
     def _release_transient_import_payload(request: Request) -> None:
         """Drop OCR/parser-only attributes once SQLite has persisted them."""
-        for name in ("_ocr_text", "_parser_diagnostics", "_pending_case_ids", "_pending_new_case_title", "_pending_new_case_note"):
+        for name in (
+            "_ocr_text",
+            "_parser_diagnostics",
+            "_pending_case_ids",
+            "_pending_new_case_title",
+            "_pending_new_case_note",
+            "_expected_source_sha256",
+        ):
             try:
                 delattr(request, name)
             except AttributeError:
@@ -156,17 +164,34 @@ class RequestService:
         pending_case_ids = getattr(request, "_pending_case_ids", ()) or ()
         pending_new_case_title = str(getattr(request, "_pending_new_case_title", "") or "").strip()
         pending_new_case_note = str(getattr(request, "_pending_new_case_note", "") or "")
+        expected_sha256 = str(getattr(request, "_expected_source_sha256", "") or "").strip().lower()
         stored: StoredDocument | None = None
         source_document = ""
         source_sha256 = ""
         source_size_bytes = 0
         if request.source_document:
-            fingerprint = self.fingerprints.fingerprint(request.source_document)
-            if fingerprint is not None:
-                source_sha256 = fingerprint.sha256
-                source_size_bytes = fingerprint.size_bytes
-            stored = self.documents.store_document(request.source_document)
+            if expected_sha256:
+                stored = self.documents.store_document(
+                    request.source_document, expected_sha256=expected_sha256
+                )
+            else:
+                stored = self.documents.store_document(request.source_document)
             source_document = str(stored.path)
+            stored_fp = self.fingerprints.fingerprint(stored.path)
+            if stored_fp is not None:
+                source_sha256 = stored_fp.sha256
+                source_size_bytes = stored_fp.size_bytes
+            elif expected_sha256:
+                source_sha256 = expected_sha256
+                try:
+                    source_size_bytes = int(stored.path.stat().st_size)
+                except OSError:
+                    source_size_bytes = 0
+            else:
+                fallback_fp = self.fingerprints.fingerprint(request.source_document)
+                if fallback_fp is not None:
+                    source_sha256 = fallback_fp.sha256
+                    source_size_bytes = fallback_fp.size_bytes
 
         persisted = replace(
             request,
@@ -218,7 +243,6 @@ class RequestService:
         old_path = current.source_document or ""
         requested_path = request.source_document or ""
         stored: StoredDocument | None = None
-        trash_path: Path | None = None
 
         same_document = False
         if old_path and requested_path:
@@ -226,24 +250,34 @@ class RequestService:
                 self.documents.normalize_path(old_path)
                 == self.documents.normalize_path(requested_path)
             )
+            if not same_document:
+                try:
+                    same_document = os.path.samefile(old_path, requested_path)
+                except OSError:
+                    same_document = False
 
         if same_document:
             final_path = old_path
             final_sha256 = current.source_sha256
             final_size_bytes = current.source_size_bytes
         elif requested_path:
-            fingerprint = self.fingerprints.fingerprint(requested_path)
-            final_sha256 = fingerprint.sha256 if fingerprint is not None else ""
-            final_size_bytes = fingerprint.size_bytes if fingerprint is not None else 0
-            stored = self.documents.store_document(requested_path)
+            stored = self.documents.store_document(
+                requested_path,
+                owner_request_id=request.id,
+            )
             final_path = str(stored.path)
+            stored_fp = self.fingerprints.fingerprint(stored.path)
+            if stored_fp is not None:
+                final_sha256 = stored_fp.sha256
+                final_size_bytes = stored_fp.size_bytes
+            else:
+                fallback_fp = self.fingerprints.fingerprint(requested_path)
+                final_sha256 = fallback_fp.sha256 if fallback_fp is not None else ""
+                final_size_bytes = fallback_fp.size_bytes if fallback_fp is not None else 0
         else:
             final_path = ""
             final_sha256 = ""
             final_size_bytes = 0
-
-        if old_path and final_path != old_path:
-            trash_path = self.documents.move_to_trash(old_path, request.id)
 
         persisted = replace(
             request,
@@ -251,27 +285,29 @@ class RequestService:
             source_sha256=final_sha256,
             source_size_bytes=final_size_bytes,
         )
-        snapshot_extra = (
-            {"_trash_path": str(trash_path)} if trash_path is not None else None
-        )
 
         try:
             self.database.update_request(
                 persisted,
                 action=action,
-                snapshot_extra=snapshot_extra,
             )
         except Exception:
-            if trash_path is not None:
-                try:
-                    self.documents.restore_from_trash(trash_path, old_path)
-                except DocumentStorageError:
-                    logger.exception(
-                        "Не удалось вернуть старый PDF после отката запроса %s",
-                        request.id,
-                    )
             self.documents.discard_created_document(stored)
             raise
+
+        if old_path and final_path != old_path:
+            if not self._is_document_referenced_by_other(
+                old_path, exclude_request_id=request.id
+            ):
+                try:
+                    self.documents.move_to_trash(old_path, request.id)
+                except Exception as error:
+                    logger.warning(
+                        "Запись %s обновлена в БД, но не удалось переместить старый PDF %s в корзину: %s",
+                        request.id,
+                        old_path,
+                        error,
+                    )
 
         request.source_document = final_path
         request.source_sha256 = final_sha256
@@ -308,8 +344,24 @@ class RequestService:
     def get_parser_metadata(self, request_id: int) -> dict:
         return self.database.get_parser_metadata(request_id)
 
-    def find_duplicate_document(self, path: str | Path, *, exclude_request_id: int | None = None):
-        return self.fingerprints.find_duplicate(path, exclude_request_id=exclude_request_id)
+    def find_duplicate_document(
+        self,
+        path: str | Path,
+        *,
+        exclude_request_id: int | None = None,
+        fingerprint=None,
+        sha256: str | None = None,
+        size_bytes: int | None = None,
+        backfill_legacy: bool = True,
+    ):
+        return self.fingerprints.find_duplicate(
+            path,
+            exclude_request_id=exclude_request_id,
+            backfill_legacy=backfill_legacy,
+            fingerprint=fingerprint,
+            sha256=sha256,
+            size_bytes=size_bytes,
+        )
 
     def backfill_document_fingerprints(self, *, limit: int | None = None) -> int:
         return self.fingerprints.backfill_missing(limit=limit)
@@ -363,13 +415,42 @@ class RequestService:
     ) -> list[Request]:
         return self.database.search_requests_for_case_linking(query, exclude_case_id, limit)
 
+    def _is_document_referenced_by_other(
+        self,
+        path: str | Path,
+        *,
+        exclude_request_id: int | None,
+    ) -> bool:
+        if not path:
+            return False
+        target_resolved = self.documents.resolve_document_reference(path)
+        target_norm = self.documents.normalize_path(target_resolved or path)
+        for req in self.database.get_requests_with_documents():
+            if exclude_request_id is not None and req.id == exclude_request_id:
+                continue
+            other_raw = getattr(req, "source_document", "") or ""
+            if not other_raw:
+                continue
+            other_resolved = self.documents.resolve_document_reference(other_raw)
+            other_norm = self.documents.normalize_path(other_resolved or other_raw)
+            if other_norm == target_norm:
+                return True
+            try:
+                if os.path.samefile(str(target_norm), str(other_norm)):
+                    return True
+            except OSError:
+                pass
+        return False
+
     def delete_request(self, request_id: int) -> bool:
         request = self.database.get_request(request_id)
         if request is None:
             return False
 
         trash_path: Path | None = None
-        if request.source_document:
+        if request.source_document and not self._is_document_referenced_by_other(
+            request.source_document, exclude_request_id=request_id
+        ):
             trash_path = self.documents.move_to_trash(
                 request.source_document, request_id
             )
@@ -417,6 +498,7 @@ class RequestService:
         )
         source_override = str(expected_target) if expected_target is not None else ""
         expected_restored_from: Path | None = None
+        restored_target_path: Path | None = None
         current_trash: Path | None = None
 
         current = self.database.get_request(request_id)
@@ -424,49 +506,53 @@ class RequestService:
         current_resolved = self.documents.resolve_document_reference(current_source)
         current_path = str(current_resolved) if current_resolved is not None else current_source
 
-        # Preserve the currently attached version so restore itself is reversible.
-        if current_path and (
-            not source_override
-            or self.documents.normalize_path(current_path)
-            != self.documents.normalize_path(source_override)
-        ):
-            current_trash = self.documents.move_to_trash(current_path, request_id)
+        try:
+            # Preserve the currently attached version so restore itself is reversible.
+            if current_path and (
+                not source_override
+                or self.documents.normalize_path(current_path)
+                != self.documents.normalize_path(source_override)
+            ):
+                if not self._is_document_referenced_by_other(
+                    current_path, exclude_request_id=request_id
+                ):
+                    current_trash = self.documents.move_to_trash(current_path, request_id)
 
-        if expected_target is not None and not expected_target.exists():
-            exact_trash = snapshot.get("_trash_path")
-            exact_trash_path = (
-                Path(self.database.decode_runtime_reference(exact_trash))
-                if exact_trash
+            if expected_target is not None and not expected_target.exists():
+                exact_trash = snapshot.get("_trash_path")
+                exact_trash_path = (
+                    Path(self.database.decode_runtime_reference(exact_trash))
+                    if exact_trash
+                    else None
+                )
+                trash_candidate = (
+                    exact_trash_path
+                    if exact_trash_path is not None and exact_trash_path.exists()
+                    else self.documents.find_latest_trashed(expected_source, request_id)
+                )
+
+                if trash_candidate is not None:
+                    expected_restored_from = trash_candidate
+                    restored_path = self.documents.restore_from_trash(
+                        trash_candidate, expected_target
+                    )
+                    restored_target_path = Path(restored_path)
+                    # History/delete restore returns a real existing file. Persist
+                    # its canonical spelling so callers comparing against the path
+                    # originally returned by store_document() see the same value.
+                    canonical_restored = self.documents.resolve_document_reference(
+                        restored_path
+                    )
+                    source_override = str(canonical_restored or restored_path)
+                else:
+                    source_override = ""
+
+            snapshot_extra = (
+                {"_trash_path": str(current_trash)}
+                if current_trash is not None
                 else None
             )
-            trash_candidate = (
-                exact_trash_path
-                if exact_trash_path is not None and exact_trash_path.exists()
-                else self.documents.find_latest_trashed(expected_source, request_id)
-            )
 
-            if trash_candidate is not None:
-                expected_restored_from = trash_candidate
-                restored_path = self.documents.restore_from_trash(
-                    trash_candidate, expected_target
-                )
-                # History/delete restore returns a real existing file. Persist
-                # its canonical spelling so callers comparing against the path
-                # originally returned by store_document() see the same value.
-                canonical_restored = self.documents.resolve_document_reference(
-                    restored_path
-                )
-                source_override = str(canonical_restored or restored_path)
-            else:
-                source_override = ""
-
-        snapshot_extra = (
-            {"_trash_path": str(current_trash)}
-            if current_trash is not None
-            else None
-        )
-
-        try:
             return self.database.restore_request_from_history(
                 history_id,
                 source_document_override=source_override,
@@ -474,10 +560,14 @@ class RequestService:
             )
         except Exception:
             # Put the requested historical file back where it came from.
-            if expected_restored_from is not None and expected_target is not None and expected_target.exists():
+            if (
+                expected_restored_from is not None
+                and restored_target_path is not None
+                and restored_target_path.exists()
+            ):
                 try:
                     expected_restored_from.parent.mkdir(parents=True, exist_ok=True)
-                    expected_target.replace(expected_restored_from)
+                    restored_target_path.replace(expected_restored_from)
                 except OSError:
                     logger.exception(
                         "Не удалось откатить восстановление исторического PDF %s",
@@ -487,9 +577,8 @@ class RequestService:
             # Return the pre-restore current file to its original/current storage location.
             if current_trash is not None and current_path:
                 try:
-                    restore_target = self.documents.documents_dir / Path(current_path).name
-                    self.documents.restore_from_trash(current_trash, restore_target)
-                except DocumentStorageError:
+                    self.documents.restore_from_trash(current_trash, Path(current_path))
+                except (DocumentStorageError, OSError):
                     logger.exception(
                         "Не удалось вернуть текущий PDF после ошибки восстановления %s",
                         request_id,

@@ -59,9 +59,7 @@ def main() -> int:
             sys.stdout.write(line)
             lines.append(line)
         proc.wait()
-        full_out = "".join(lines)
-        is_ok = ("\nOK" in full_out or full_out.startswith("OK")) and "FAILED (" not in full_out
-        if proc.returncode != 0 and not is_ok:
+        if proc.returncode != 0:
             failures.append("unit tests failed")
 
     if failures:

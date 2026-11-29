@@ -4,7 +4,9 @@ from contextlib import closing
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 from dataclasses import dataclass, field
@@ -316,21 +318,23 @@ class DatabaseMergeService:
         # 1. Защитный бэкап рабочей БД
         self._create_pre_merge_backup(backup_service)
 
-        conn = sqlite3.connect(str(self.current_db_path), timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 10000")
-
-        rollback_conn = sqlite3.connect(str(analysis.rollback_db_path))
-        rollback_conn.row_factory = sqlite3.Row
-        rollback_conn.execute("PRAGMA query_only = ON")
-
+        conn = None
+        rollback_conn = None
         reserved_names: set[str] = set()
         # Keep track of PDFs created by this merge so failed items (and a failed
         # outer transaction) cannot leave orphaned files in the live documents dir.
         self._merge_created_files: list[Path] = []
 
         try:
+            conn = sqlite3.connect(str(self.current_db_path), timeout=10.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 10000")
+
+            rollback_conn = sqlite3.connect(str(analysis.rollback_db_path))
+            rollback_conn.row_factory = sqlite3.Row
+            rollback_conn.execute("PRAGMA query_only = ON")
+
             conn.execute("BEGIN IMMEDIATE")
 
             # 2. Добавление записей, существующих только в сохранённой копии
@@ -396,7 +400,11 @@ class DatabaseMergeService:
                 result.success = True
 
         except Exception as e:
-            conn.rollback()
+            if conn is not None:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
             self._cleanup_merge_files(0, reserved_names)
             result.imported_count = 0
             result.conflict_resolved = 0
@@ -404,25 +412,48 @@ class DatabaseMergeService:
             result.errors.append(f"Критическая ошибка слияния (транзакция откатана): {e}")
             logger.exception("Merge failed, rolled back")
         finally:
-            rollback_conn.close()
-            conn.close()
+            if rollback_conn is not None:
+                rollback_conn.close()
+            if conn is not None:
+                conn.close()
             self._merge_created_files = []
 
         return result
 
     # ── Вспомогательные методы чтения и импорта ──────────────
 
+    def _known_request_columns(self) -> set[str]:
+        known = set(self._STANDARD_REQUEST_COLUMNS) | {"id", "created_at", "updated_at"}
+        if self.current_db_path.is_file():
+            try:
+                with closing(sqlite3.connect(str(self.current_db_path), timeout=5.0)) as cur_conn:
+                    for row in cur_conn.execute("PRAGMA table_info(requests)").fetchall():
+                        name = str(row[1])
+                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                            known.add(name)
+            except sqlite3.Error:
+                pass
+        return known
+
     def _load_requests(self, db_path: Path, query_only: bool = False) -> list[dict]:
         """Загрузить все записи таблицы requests."""
+        allowed = self._known_request_columns()
         conn = sqlite3.connect(str(db_path))
         conn.row_factory = sqlite3.Row
         if query_only:
             conn.execute("PRAGMA query_only = ON")
         try:
             cursor = conn.execute("PRAGMA table_info(requests)")
-            columns = [row[1] for row in cursor.fetchall()]
+            columns = [
+                str(row[1])
+                for row in cursor.fetchall()
+                if str(row[1]) in allowed and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(row[1]))
+            ]
+            if not columns:
+                return []
+            quoted_cols = ", ".join(f'"{col}"' for col in columns)
             rows = conn.execute(
-                f"SELECT {', '.join(columns)} FROM requests ORDER BY id"
+                f'SELECT {quoted_cols} FROM requests ORDER BY "id"'
             ).fetchall()
             return [dict(row) for row in rows]
         finally:
@@ -453,15 +484,22 @@ class DatabaseMergeService:
         # Пробуем декодировать как портабельный токен
         if text.startswith("@runtime/"):
             decoded = decode_runtime_path(text, self.runtime_root)
-            if decoded and decoded.is_file():
-                return decoded
-            subpath = text[len("@runtime/"):].lstrip("/\\")
+            if decoded is None:
+                return None
+            if decoded.is_file() and decoded.suffix.lower() == ".pdf":
+                return decoded.resolve()
+            try:
+                rel_parts = decoded.relative_to(Path(os.path.abspath(os.fspath(self.runtime_root)))).parts
+            except ValueError:
+                rel_parts = (decoded.name,)
+            token_name = Path(decoded.name)
             token_candidates = [
-                self.runtime_root / subpath,
-                rollback_db_path.parent / subpath,
-                rollback_db_path.parent.parent / subpath,
-                rollback_db_path.parent / Path(subpath).name,
-                self.documents_dir / Path(subpath).name,
+                rollback_db_path.parent.joinpath(*rel_parts),
+                rollback_db_path.parent.parent.joinpath(*rel_parts),
+                rollback_db_path.parent / token_name,
+                rollback_db_path.parent / "documents" / token_name,
+                rollback_db_path.parent.parent / "documents" / token_name,
+                self.documents_dir / token_name,
             ]
             for c in token_candidates:
                 try:
@@ -469,6 +507,7 @@ class DatabaseMergeService:
                         return c.resolve()
                 except OSError:
                     continue
+            return None
 
         # Ищем относительно rollback_db и documents (блокируем выход за пределы через .. и не-PDF)
         raw = Path(text)
@@ -557,6 +596,120 @@ class DatabaseMergeService:
                 return candidate
             index += 1
 
+    _STANDARD_REQUEST_COLUMNS = frozenset(
+        {
+            "received_date",
+            "due_date",
+            "completed_date",
+            "from_department",
+            "from_position",
+            "from_person",
+            "to_person",
+            "request_subject",
+            "note",
+            "status",
+            "source_document",
+            "is_pinned",
+            "source_sha256",
+            "source_size_bytes",
+        }
+    )
+
+    def _prepare_request_columns_and_values(
+        self,
+        conn: sqlite3.Connection,
+        source_record: dict | sqlite3.Row,
+        new_source_doc: str,
+        *,
+        exclude_columns: set[str] | frozenset[str],
+        fallback_received_date: str | None = None,
+    ) -> tuple[list[str], list[object]]:
+        """Prepare target requests columns and coerced values from destination schema and source record."""
+        record_map = dict(source_record)
+        destination_columns = [
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(requests)").fetchall()
+            if str(row[1]) not in exclude_columns
+        ]
+        record_keys = set(record_map)
+        cols = [
+            column
+            for column in destination_columns
+            if column in record_keys or column in self._STANDARD_REQUEST_COLUMNS
+        ]
+        values: list[object] = []
+        for column in cols:
+            value = record_map.get(column)
+            if column == "source_document":
+                values.append(new_source_doc or "")
+            elif column == "is_pinned":
+                values.append(int(value or 0))
+            elif column == "source_size_bytes":
+                values.append(int(value or 0))
+            elif column == "source_sha256":
+                values.append(str(value or ""))
+            elif column == "received_date":
+                values.append(
+                    str(value or fallback_received_date or datetime.now().strftime("%d.%m.%Y"))
+                )
+            elif column == "status":
+                values.append(str(value or "Новый"))
+            elif column in self._STANDARD_REQUEST_COLUMNS:
+                values.append(str(value or ""))
+            else:
+                # Newly migrated columns keep their original SQLite value/type;
+                # omitted columns not present in the source use schema defaults.
+                values.append(value)
+        return cols, values
+
+    def _merge_case_links(
+        self,
+        conn: sqlite3.Connection,
+        rollback_conn: sqlite3.Connection,
+        source_request_id: int,
+        target_request_id: int,
+        rollback_tables: set[str],
+        current_tables: set[str],
+    ) -> None:
+        """Merge related-case links from rollback record into target request without duplicates."""
+        if not (
+            {"cases", "case_requests"}.issubset(rollback_tables)
+            and {"cases", "case_requests"}.issubset(current_tables)
+        ):
+            return
+        case_rows = rollback_conn.execute(
+            "SELECT c.title, c.note, c.created_at, c.updated_at, cr.added_at "
+            "FROM case_requests cr JOIN cases c ON c.id = cr.case_id "
+            "WHERE cr.request_id = ? ORDER BY c.id",
+            (source_request_id,),
+        ).fetchall()
+        for c_row in case_rows:
+            title = str(c_row["title"] or "").strip()
+            if not title:
+                continue
+            existing_case = conn.execute(
+                "SELECT id FROM cases WHERE title = ? LIMIT 1", (title,)
+            ).fetchone()
+            if existing_case:
+                target_case_id = int(existing_case["id"])
+            else:
+                cur_case = conn.execute(
+                    "INSERT INTO cases (title, note, created_at, updated_at) "
+                    "VALUES (?, ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP))",
+                    (
+                        title,
+                        str(c_row["note"] or ""),
+                        c_row["created_at"],
+                        c_row["updated_at"],
+                    ),
+                )
+                target_case_id = int(cur_case.lastrowid)
+            conn.execute(
+                "INSERT OR IGNORE INTO case_requests (case_id, request_id, added_at) "
+                "VALUES (?, ?, COALESCE(?, CURRENT_TIMESTAMP))",
+                (target_case_id, target_request_id, c_row["added_at"]),
+            )
+
     def _import_record(
         self,
         conn: sqlite3.Connection,
@@ -575,58 +728,13 @@ class DatabaseMergeService:
         if found_file:
             new_source_doc = self._copy_document_to_runtime(found_file, reserved_names)
 
-        # Read the destination schema at runtime. A hard-coded column list
-        # silently discards fields introduced by newer migrations when merging
-        # a database from a later version. Preserve every column present in both
-        # the destination schema and the source record, while retaining explicit
-        # safe defaults for the long-standing request fields.
-        standard_cols = {
-            "received_date",
-            "due_date",
-            "completed_date",
-            "from_department",
-            "from_position",
-            "from_person",
-            "to_person",
-            "request_subject",
-            "note",
-            "status",
-            "source_document",
-            "is_pinned",
-            "source_sha256",
-            "source_size_bytes",
-        }
-        destination_columns = [
-            str(row[1])
-            for row in conn.execute("PRAGMA table_info(requests)").fetchall()
-            if str(row[1]) != "id"
-        ]
-        record_keys = set(record)
-        cols = [
-            column for column in destination_columns
-            if column in record_keys or column in standard_cols
-        ]
-        values = []
-        for column in cols:
-            value = record.get(column)
-            if column == "source_document":
-                values.append(new_source_doc or "")
-            elif column == "is_pinned":
-                values.append(int(value or 0))
-            elif column == "source_size_bytes":
-                values.append(int(value or 0))
-            elif column == "source_sha256":
-                values.append(str(value or ""))
-            elif column == "received_date":
-                values.append(str(value or record.get("created_at") or datetime.now().strftime("%d.%m.%Y")))
-            elif column == "status":
-                values.append(str(value or "Новый"))
-            elif column in standard_cols:
-                values.append(str(value or ""))
-            else:
-                # Newly migrated columns keep their original SQLite value/type;
-                # omitted columns not present in the source use schema defaults.
-                values.append(value)
+        cols, values = self._prepare_request_columns_and_values(
+            conn,
+            record,
+            new_source_doc,
+            exclude_columns={"id"},
+            fallback_received_date=record.get("created_at"),
+        )
 
         placeholders = ", ".join(["?"] * len(cols))
         cur = conn.execute(
@@ -709,34 +817,14 @@ class DatabaseMergeService:
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        if {"cases", "case_requests"}.issubset(rollback_tables) and {"cases", "case_requests"}.issubset(current_tables):
-            case_rows = rollback_conn.execute(
-                "SELECT c.title, c.note, c.created_at, c.updated_at, cr.added_at "
-                "FROM case_requests cr JOIN cases c ON c.id = cr.case_id "
-                "WHERE cr.request_id = ? ORDER BY c.id",
-                (old_id,),
-            ).fetchall()
-            for c_row in case_rows:
-                title = str(c_row["title"] or "").strip()
-                if not title:
-                    continue
-                existing_case = conn.execute(
-                    "SELECT id FROM cases WHERE title = ? LIMIT 1", (title,)
-                ).fetchone()
-                if existing_case:
-                    target_case_id = int(existing_case["id"])
-                else:
-                    cur_case = conn.execute(
-                        "INSERT INTO cases (title, note, created_at, updated_at) "
-                        "VALUES (?, ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP))",
-                        (title, str(c_row["note"] or ""), c_row["created_at"], c_row["updated_at"]),
-                    )
-                    target_case_id = int(cur_case.lastrowid)
-                conn.execute(
-                    "INSERT OR IGNORE INTO case_requests (case_id, request_id, added_at) "
-                    "VALUES (?, ?, COALESCE(?, CURRENT_TIMESTAMP))",
-                    (target_case_id, new_id, c_row["added_at"]),
-                )
+        self._merge_case_links(
+            conn,
+            rollback_conn,
+            old_id,
+            new_id,
+            rollback_tables,
+            current_tables,
+        )
 
         return new_id
 
@@ -779,41 +867,14 @@ class DatabaseMergeService:
             if found_file:
                 new_source_doc = self._copy_document_to_runtime(found_file, reserved_names)
 
-            cols = [
-                "received_date",
-                "due_date",
-                "completed_date",
-                "from_department",
-                "from_position",
-                "from_person",
-                "to_person",
-                "request_subject",
-                "note",
-                "status",
-                "source_document",
-                "is_pinned",
-                "source_sha256",
-                "source_size_bytes",
-            ]
+            cols, vals = self._prepare_request_columns_and_values(
+                conn,
+                rb_rec,
+                new_source_doc,
+                exclude_columns={"id", "created_at", "updated_at"},
+                fallback_received_date=cur_rec["received_date"],
+            )
             set_clause = ", ".join([f"{c} = ?" for c in cols]) + ", updated_at = CURRENT_TIMESTAMP"
-            rb_keys = set(rb_rec.keys())
-            vals = []
-            for c in cols:
-                val = rb_rec[c] if c in rb_keys else None
-                if c == "source_document":
-                    vals.append(new_source_doc or "")
-                elif c == "is_pinned":
-                    vals.append(int(val or 0))
-                elif c == "source_size_bytes":
-                    vals.append(int(val or 0))
-                elif c == "source_sha256":
-                    vals.append(str(val or ""))
-                elif c == "received_date":
-                    vals.append(str(val or cur_rec["received_date"] or datetime.now().strftime("%d.%m.%Y")))
-                elif c == "status":
-                    vals.append(str(val or "Новый"))
-                else:
-                    vals.append(str(val or ""))
             vals.append(conflict.current_id)
 
             conn.execute(f"UPDATE requests SET {set_clause} WHERE id = ?", vals)
@@ -873,6 +934,15 @@ class DatabaseMergeService:
                     "DELETE FROM request_parser_metadata WHERE request_id = ?",
                     (conflict.current_id,),
                 )
+
+            self._merge_case_links(
+                conn,
+                rollback_conn,
+                conflict.rollback_id,
+                conflict.current_id,
+                rollback_tables,
+                current_tables,
+            )
 
     def _create_pre_merge_backup(self, backup_service):
         """Создать уникальную защитную копию рабочей БД перед слиянием."""

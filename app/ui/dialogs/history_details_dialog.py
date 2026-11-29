@@ -214,26 +214,34 @@ class HistoryDetailsDialog(QDialog):
     def _description_html(raw_text):
         raw_text = raw_text or "Изменения отсутствуют"
         try:
-            if ":" in raw_text and "|" in raw_text and " -> " in raw_text:
+            if ":" in raw_text and "|" in raw_text and (" → " in raw_text or " -> " in raw_text):
                 prefix, rest = raw_text.split(":", 1)
-                dept_part, rest2 = rest.split(" · ", 1)
-                sender, rest3 = rest2.split(" -> ", 1)
-                target, rest4 = rest3.split(" | ", 1)
-                file_name = "Без файла"
-                subject = rest4
-                if "[Файл:" in rest4:
-                    subject, file_part = rest4.split("[Файл:", 1)
-                    file_name = file_part.rstrip("]")
-                return (
-                    f"<div style='margin-bottom: 18px;'><b style='color: #101828; font-size: 15px;'>{escape(prefix.strip())}</b></div>"
-                    "<table width='100%' cellpadding='5' cellspacing='0'>"
-                    f"<tr><td width='75' style='color: #667085;'>Отдел:</td><td style='color: #101828; font-weight: 600;'>{escape(dept_part.strip(' «»'))}</td></tr>"
-                    f"<tr><td style='color: #667085;'>От кого:</td><td style='color: #101828; font-weight: 600;'>{escape(sender.strip())}</td></tr>"
-                    f"<tr><td style='color: #667085;'>На кого:</td><td style='color: #101828; font-weight: 600;'>{escape(target.strip())}</td></tr>"
-                    f"<tr><td style='color: #667085;'>Суть:</td><td style='color: #101828; font-weight: 600;'>{escape(subject.strip(' «»'))}</td></tr>"
-                    f"<tr><td style='color: #667085;'>Файл:</td><td style='color: #027A48; font-weight: 600;'>{escape(file_name.strip())}</td></tr>"
-                    "</table>"
-                )
+                arrow_candidates = [
+                    (rest.find(sep), sep) for sep in (" → ", " -> ") if sep in rest
+                ]
+                if arrow_candidates:
+                    _, arrow = min(arrow_candidates, key=lambda item: item[0])
+                    before_arrow, rest3 = rest.split(arrow, 1)
+                    if " · " in before_arrow:
+                        dept_part, sender = before_arrow.split(" · ", 1)
+                    else:
+                        dept_part, sender = before_arrow, "—"
+                    target, rest4 = rest3.split(" | ", 1)
+                    file_name = "Без файла"
+                    subject = rest4
+                    if "[Файл:" in rest4:
+                        subject, file_part = rest4.split("[Файл:", 1)
+                        file_name = file_part.rstrip("]")
+                    return (
+                        f"<div style='margin-bottom: 18px;'><b style='color: #101828; font-size: 15px;'>{escape(prefix.strip())}</b></div>"
+                        "<table width='100%' cellpadding='5' cellspacing='0'>"
+                        f"<tr><td width='75' style='color: #667085;'>Отдел:</td><td style='color: #101828; font-weight: 600;'>{escape(dept_part.strip(' «»'))}</td></tr>"
+                        f"<tr><td style='color: #667085;'>От кого:</td><td style='color: #101828; font-weight: 600;'>{escape(sender.strip())}</td></tr>"
+                        f"<tr><td style='color: #667085;'>На кого:</td><td style='color: #101828; font-weight: 600;'>{escape(target.strip())}</td></tr>"
+                        f"<tr><td style='color: #667085;'>Суть:</td><td style='color: #101828; font-weight: 600;'>{escape(subject.strip(' «»'))}</td></tr>"
+                        f"<tr><td style='color: #667085;'>Файл:</td><td style='color: #027A48; font-weight: 600;'>{escape(file_name.strip())}</td></tr>"
+                        "</table>"
+                    )
         except (ValueError, TypeError):
             pass
         return escape(raw_text).replace("\n", "<br>")

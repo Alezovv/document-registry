@@ -4,9 +4,11 @@ from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
 import logging
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
+import tempfile
 import threading
 import uuid
 
@@ -47,6 +49,7 @@ class DocumentDeleteResult:
     path: Path
     related_request_id: int | None
     removed: bool
+    trashed_path: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,25 @@ class DocumentService:
         # machine-specific runtime-root metadata.
         self._runtime_rebind_reported = False
         self.set_documents_dir(self.documents_dir)
+        self._cleanup_orphaned_trash_staging()
+
+    def _cleanup_orphaned_trash_staging(self) -> None:
+        parent = self.trash_dir.parent
+        if not parent.is_dir():
+            return
+        for item in parent.iterdir():
+            if not (item.is_dir() and item.name.startswith(".trash_cleanup_")):
+                continue
+            try:
+                if any(item.iterdir()):
+                    self._merge_directory_without_overwrite(item, self.trash_dir)
+                shutil.rmtree(item, ignore_errors=True)
+            except OSError:
+                logger.debug(
+                    "Не удалось очистить осиротевший каталог очистки корзины %s",
+                    item,
+                    exc_info=True,
+                )
 
     @staticmethod
     def _absolute_without_resolving(path: str | Path) -> Path:
@@ -232,7 +254,7 @@ class DocumentService:
         self.documents_dir.mkdir(parents=True, exist_ok=True)
         entries: list[DocumentEntry] = []
         for path in self.documents_dir.iterdir():
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".pdf":
                 continue
             try:
                 stat = path.stat()
@@ -336,30 +358,103 @@ class DocumentService:
                 return candidate
             index += 1
 
-    def store_document(self, source_path: str | Path) -> StoredDocument:
+    @staticmethod
+    def _hash_file_fresh(file_path: Path) -> str:
+        sha256 = hashlib.sha256()
+        with file_path.open("rb") as handle:
+            while True:
+                chunk = handle.read(1024 * 1024)
+                if not chunk:
+                    break
+                sha256.update(chunk)
+        return sha256.hexdigest().lower()
+
+    def store_document(
+        self,
+        source_path: str | Path,
+        *,
+        expected_sha256: str | None = None,
+        owner_request_id: int | None = None,
+    ) -> StoredDocument:
         source = self.normalize_path(source_path)
         self._validate_pdf(source)
         self.documents_dir.mkdir(parents=True, exist_ok=True)
+        expected_digest = str(expected_sha256 or "").strip().lower()
 
         try:
             if self._same_directory(source.parent, self.documents_dir):
-                return StoredDocument(
-                    self._canonical_existing_path(source),
-                    created=False,
+                related = self.find_related_request(source)
+                occupied_by_other = related is not None and (
+                    owner_request_id is None or related.id != owner_request_id
                 )
+                if not occupied_by_other:
+                    if expected_digest and self._hash_file_fresh(source) != expected_digest:
+                        raise DocumentStorageError(
+                            "Исходный PDF-файл изменился после распознавания. Повторите импорт документа."
+                        )
+                    return StoredDocument(
+                        self._canonical_existing_path(source),
+                        created=False,
+                    )
 
             destination = self._unique_destination(source)
             if destination.exists():
+                if expected_digest and self._hash_file_fresh(destination) != expected_digest:
+                    raise DocumentStorageError(
+                        "Исходный PDF-файл изменился после распознавания. Повторите импорт документа."
+                    )
                 return StoredDocument(
                     self._canonical_existing_path(destination),
                     created=False,
                 )
 
-            shutil.copy2(source, destination)
+            temp_fd: int | None = None
+            temp_name: str | None = None
+            try:
+                temp_fd, temp_name = tempfile.mkstemp(
+                    prefix=f".{destination.name}.",
+                    suffix=".part",
+                    dir=self.documents_dir,
+                )
+                hasher = hashlib.sha256()
+                with source.open("rb") as src_handle, os.fdopen(temp_fd, "wb") as dst_handle:
+                    temp_fd = None
+                    while True:
+                        chunk = src_handle.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        dst_handle.write(chunk)
+                    dst_handle.flush()
+                    os.fsync(dst_handle.fileno())
+                if expected_digest and hasher.hexdigest().lower() != expected_digest:
+                    raise DocumentStorageError(
+                        "Исходный PDF-файл изменился после распознавания. Повторите импорт документа."
+                    )
+                try:
+                    shutil.copystat(source, temp_name)
+                except OSError:
+                    pass
+                os.replace(temp_name, destination)
+                temp_name = None
+            finally:
+                if temp_fd is not None:
+                    try:
+                        os.close(temp_fd)
+                    except OSError:
+                        pass
+                if temp_name is not None:
+                    try:
+                        Path(temp_name).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
             return StoredDocument(
                 self._canonical_existing_path(destination),
                 created=True,
             )
+        except DocumentStorageError:
+            raise
         except OSError as error:
             raise DocumentStorageError(
                 f"Не удалось сохранить PDF {source.name}: {error}"
@@ -481,13 +576,30 @@ class DocumentService:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    @staticmethod
+    def _is_strictly_inside_dir(path: Path, root_dir: Path) -> bool:
+        try:
+            rel = path.resolve(strict=False).relative_to(root_dir.resolve(strict=False))
+        except (ValueError, OSError, RuntimeError):
+            return False
+        return bool(rel.parts)
+
     def move_to_trash(
         self,
         path: str | Path,
         owner_id: int | None = None,
     ) -> Path | None:
         source = self.normalize_path(path)
-        if not source.exists():
+        if not source.exists() and not source.is_symlink():
+            return None
+        if source.is_symlink() or not source.is_file():
+            logger.warning("Отказ перемещения в корзину не-файла или симлинка: %s", source)
+            return None
+        if source.suffix.lower() != ".pdf":
+            logger.warning("Отказ перемещения в корзину файла с расширением != .pdf: %s", source)
+            return None
+        if not self._is_strictly_inside_dir(source, self.documents_dir):
+            logger.warning("Отказ перемещения в корзину файла вне каталога документов: %s", source)
             return None
 
         target_dir = self._owner_trash_dir(owner_id)
@@ -516,8 +628,14 @@ class DocumentService:
     ) -> Path:
         source = self.normalize_path(trash_path)
         target = self.normalize_path(destination)
-        if not source.is_file():
-            raise DocumentStorageError(f"Файл в корзине не найден: {source}")
+        if source.is_symlink() or not source.is_file():
+            raise DocumentStorageError(f"Файл в корзине не найден или недопустим: {source}")
+        if source.suffix.lower() != ".pdf":
+            raise DocumentStorageError(f"Недопустимый тип файла в корзине: {source}")
+        if not self._is_strictly_inside_dir(source, self.trash_dir):
+            raise DocumentStorageError(f"Файл вне каталога корзины: {source}")
+        if target.suffix.lower() != ".pdf" or not self._is_strictly_inside_dir(target, self.documents_dir):
+            raise DocumentStorageError(f"Недопустимый целевой путь восстановления: {target}")
 
         # Never attach an existing, unrelated document to the restored request.
         # Preserve both files by choosing a collision-free destination.
@@ -641,7 +759,27 @@ class DocumentService:
 
         if resolved_target == resolved_root:
             raise DocumentStorageError("Нельзя удалить сам каталог документов.")
+        if target.is_symlink():
+            raise DocumentStorageError("Удаление символических ссылок запрещено.")
         if not target.exists():
             raise FileNotFoundError(target)
-        target.unlink()
-        return DocumentDeleteResult(target, None, True)
+        if not target.is_file():
+            raise DocumentStorageError("Можно удалять только файлы.")
+
+        target_dir = self._owner_trash_dir(None)
+        trash_target = target_dir / target.name
+        if trash_target.exists():
+            index = 2
+            while True:
+                candidate = target_dir / f"{target.stem} ({index}){target.suffix}"
+                if not candidate.exists():
+                    trash_target = candidate
+                    break
+                index += 1
+        try:
+            shutil.move(str(target), str(trash_target))
+        except OSError as error:
+            raise DocumentStorageError(
+                f"Не удалось переместить несвязанный файл в корзину: {error}"
+            ) from error
+        return DocumentDeleteResult(target, None, True, trashed_path=trash_target)

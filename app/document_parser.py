@@ -242,6 +242,17 @@ class DocumentParser(
         return regions
 
     @classmethod
+    def _preparsed_text_hash(cls, text: str) -> str:
+        stripped = re.sub(
+            r"^---\s*Страница\s+\d+\s*---\s*$",
+            "",
+            text or "",
+            flags=re.MULTILINE,
+        )
+        normalized = cls._prepare_ocr_text(stripped)
+        return hashlib.sha256(normalized.strip().encode("utf-8")).hexdigest()
+
+    @classmethod
     def is_extraction_sufficient(
         cls,
         text: str,
@@ -259,11 +270,17 @@ class DocumentParser(
         - to_person: target person (if present) must NOT be confused with the signer or executor.
         - request_subject: subject is present and meaningful (>= 10 chars).
         """
+        text = cls._prepare_ocr_text(text or "")
         if not text or len(text.strip()) < 50:
             suggested = cls.suggest_retry_regions("", blocks, ["text_too_short"])
             return SufficiencyResult(False, "text_too_short", suggested, ["text_too_short"])
 
-        blocks_list = blocks or []
+        blocks_list: list[dict[str, Any]] = []
+        for block in blocks or []:
+            copied = dict(block)
+            if isinstance(copied.get("text"), str):
+                copied["text"] = cls._prepare_ocr_text(copied["text"])
+            blocks_list.append(copied)
         zones = cls._layout_zones(text, blocks_list)
         header_text = zones.get("header", "")
         incoming_text = zones.get("incoming", "")
@@ -322,8 +339,7 @@ class DocumentParser(
         # 7. Target person vs Signer (no role confusion):
         to_person_val = cls._extract_to_person(content_text) or cls._extract_to_person(body_text)
 
-        clean_text = text.strip()
-        text_sha = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()
+        text_sha = cls._preparsed_text_hash(text)
 
         preparsed = {
             "_text_len": len(text),
@@ -396,7 +412,7 @@ class DocumentParser(
         if isinstance(raw_preparsed, dict):
             clean_body = re.sub(r"^---\s*Страница\s+\d+\s*---\s*", "", text).strip()
             expected_hash = raw_preparsed.get("_text_hash")
-            current_sha = hashlib.sha256(clean_body.encode("utf-8")).hexdigest()
+            current_sha = self._preparsed_text_hash(text)
             is_valid = (
                 expected_hash == current_sha
                 or (isinstance(expected_hash, int) and expected_hash == hash(clean_body[:200] + clean_body[-200:]))

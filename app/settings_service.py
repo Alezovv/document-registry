@@ -1,16 +1,21 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import logging
 from pathlib import Path
 import tempfile
 
-from app.portable_paths import RUNTIME_TOKEN, absolute_without_resolving
+from app.portable_paths import (
+    RUNTIME_TOKEN,
+    absolute_without_resolving,
+    decode_runtime_path,
+    encode_runtime_path,
+)
 from app.resource_profile import normalize_performance_mode
 
 logger = logging.getLogger(__name__)
-VALID_PAGES = {"registry", "documents", "history", "settings", "shahmatka"}
+VALID_PAGES = {"registry", "documents", "notes", "history", "settings", "shahmatka"}
 
 
 @dataclass(slots=True)
@@ -20,6 +25,8 @@ class AppSettings:
     last_page: str = "registry"
     performance_mode: str = "auto"
     update_source_dir: str = ""
+    watch_folder_path: str = ""
+    watch_folder_ignored_hashes: list[str] = field(default_factory=list)
 
 
 class SettingsService:
@@ -57,25 +64,11 @@ class SettingsService:
         return AppSettings(documents_dir=str(self.default_documents_dir))
 
     def _decode_path(self, raw_value: object) -> Path:
-        text = str(raw_value or "").strip()
-        if text.startswith(RUNTIME_TOKEN):
-            # Avoid platform-specific string replacement tricks; Pure path parts
-            # are reconstructed from '/' which is accepted by pathlib on Windows.
-            parts = [part for part in text[len(RUNTIME_TOKEN):].split("/") if part not in {"", "."}]
-            if ".." in parts:
-                return self.default_documents_dir
-            return self._absolute_path(self.runtime_root.joinpath(*parts))
-        if not text:
-            return self.default_documents_dir
-        return self._absolute_path(text)
+        decoded = decode_runtime_path(raw_value, self.runtime_root)
+        return decoded if decoded is not None else self.default_documents_dir
 
     def _encode_path(self, value: str | Path) -> str:
-        path = self._absolute_path(value)
-        try:
-            relative = path.relative_to(self.runtime_root)
-        except ValueError:
-            return str(path)
-        return RUNTIME_TOKEN + relative.as_posix()
+        return encode_runtime_path(value, self.runtime_root)
 
     def _repair_legacy_documents_path(self, path: Path) -> Path:
         if path.exists():
@@ -109,12 +102,19 @@ class SettingsService:
             last_page = defaults.last_page
         performance_mode = normalize_performance_mode(raw.get("performance_mode"))
         update_source_dir = str(raw.get("update_source_dir") or "").strip()
+        raw_watch = str(raw.get("watch_folder_path") or "").strip()
+        watch_folder_path = str(self._decode_path(raw_watch)) if raw_watch else ""
+        watch_folder_ignored_hashes = self._normalize_hash_list(
+            raw.get("watch_folder_ignored_hashes")
+        )
         settings = AppSettings(
             documents_dir=str(documents_path),
             confirm_delete=confirm_delete,
             last_page=last_page,
             performance_mode=performance_mode,
             update_source_dir=update_source_dir,
+            watch_folder_path=watch_folder_path,
+            watch_folder_ignored_hashes=watch_folder_ignored_hashes,
         )
 
         # Rewrite legacy absolute default paths into their portable form once.
@@ -125,12 +125,31 @@ class SettingsService:
                 logger.warning("Не удалось обновить переносимый путь documents_dir")
         return settings
 
+    @staticmethod
+    def _normalize_hash_list(raw_value: object) -> list[str]:
+        if not isinstance(raw_value, list):
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in raw_value:
+            digest = str(item or "").strip().lower()
+            if not digest or digest in seen:
+                continue
+            seen.add(digest)
+            result.append(digest)
+        return result
+
     def save(self, settings: AppSettings) -> None:
         self.settings_file.parent.mkdir(parents=True, exist_ok=True)
         payload = asdict(settings)
         payload["documents_dir"] = self._encode_path(payload.get("documents_dir") or self.default_documents_dir)
         payload["performance_mode"] = normalize_performance_mode(payload.get("performance_mode"))
         payload["update_source_dir"] = str(payload.get("update_source_dir") or "").strip()
+        watch_val = str(payload.get("watch_folder_path") or "").strip()
+        payload["watch_folder_path"] = self._encode_path(watch_val) if watch_val else ""
+        payload["watch_folder_ignored_hashes"] = self._normalize_hash_list(
+            payload.get("watch_folder_ignored_hashes")
+        )
 
         temp_path: Path | None = None
         try:

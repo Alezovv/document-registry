@@ -1,68 +1,142 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import Path
-import importlib.metadata as importlib_metadata
+import re
 
-import paddlex
-from PyInstaller.utils.hooks import (
-    collect_data_files,
-    collect_dynamic_libs,
-    collect_submodules,
-    copy_metadata,
-)
+from PyInstaller.utils.hooks import collect_dynamic_libs
+try:
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo,
+        StringFileInfo,
+        StringStruct,
+        StringTable,
+        VSVersionInfo,
+        VarFileInfo,
+        VarStruct,
+    )
+except ImportError:
+    from PyInstaller.utils.versioninfo import (
+        FixedFileInfo,
+        StringFileInfo,
+        StringStruct,
+        StringTable,
+        VSVersionInfo,
+        VarFileInfo,
+        VarStruct,
+    )
 
 PACKAGING_DIR = Path(SPECPATH)
 ROOT = PACKAGING_DIR.parent
 ASSETS = ROOT / "assets"
 ICON = ASSETS / "app_icon.ico"
 
-# Main portable application (onedir). OCR resources stay external and are copied
-# by build.ps1 so recognition data can be updated without rebuilding the EXE.
+
+def _read_app_version(root_dir: Path) -> tuple[str, tuple[int, int, int, int]]:
+    init_file = root_dir / "app" / "__init__.py"
+    version_text = "1.0.0"
+    if init_file.is_file():
+        content = init_file.read_text(encoding="utf-8")
+        match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', content)
+        if match:
+            version_text = match.group(1).strip()
+    parts = re.findall(r"\d+", version_text)
+    nums = [int(p) for p in parts[:4]]
+    while len(nums) < 4:
+        nums.append(0)
+    return version_text, (nums[0], nums[1], nums[2], nums[3])
+
+
+APP_VERSION, APP_VERSION_TUPLE = _read_app_version(ROOT)
+
+
+def _make_version_info(file_description: str, original_filename: str, internal_name: str):
+    return VSVersionInfo(
+        ffi=FixedFileInfo(
+            filevers=APP_VERSION_TUPLE,
+            prodvers=APP_VERSION_TUPLE,
+            mask=0x3F,
+            flags=0x0,
+            OS=0x40004,
+            fileType=0x1,
+            subtype=0x0,
+            date=(0, 0),
+        ),
+        kids=[
+            StringFileInfo(
+                [
+                    StringTable(
+                        "040904B0",
+                        [
+                            StringStruct("CompanyName", "DocumentRegistry"),
+                            StringStruct("FileDescription", file_description),
+                            StringStruct("FileVersion", APP_VERSION),
+                            StringStruct("InternalName", internal_name),
+                            StringStruct("OriginalFilename", original_filename),
+                            StringStruct("ProductName", "DocumentRegistry"),
+                            StringStruct("ProductVersion", APP_VERSION),
+                        ],
+                    )
+                ]
+            ),
+            VarFileInfo([VarStruct("Translation", [0x0409, 1200])]),
+        ],
+    )
+
+
+main_version_info = _make_version_info(
+    "DocumentRegistry — Реестр входящих запросов",
+    "DocumentRegistry.exe",
+    "DocumentRegistry",
+)
+updater_version_info = _make_version_info(
+    "DocumentRegistry Updater",
+    "DocumentRegistryUpdater.exe",
+    "DocumentRegistryUpdater",
+)
+
+# Main portable application (onedir). External OCR weights/configs stay outside
+# the executable bundle and are copied by build.ps1.
 main_datas = []
 if ASSETS.is_dir():
     main_datas.append((str(ASSETS), "assets"))
 
-# PaddleOCR 3.x resolves the OCR pipeline through PaddleX configuration files
-# at runtime. PyInstaller does not discover those YAML/JSON resources or all
-# registry-loaded inference modules automatically, so a frozen build can import
-# paddleocr successfully yet fail on first OCR with:
-#   The pipeline (OCR) does not exist!
-# Bundle package data/metadata and dynamic inference modules explicitly.
-main_datas += collect_data_files("paddleocr", include_py_files=False)
-main_datas += collect_data_files("paddlex", include_py_files=False)
-main_datas += copy_metadata("paddleocr")
-main_datas += copy_metadata("paddlex")
+# Direct ONNX Runtime libraries required for PP-OCRv5 inference without PaddleX.
+main_binaries = collect_dynamic_libs("onnxruntime")
 
-# Follow PaddleOCR's official PyInstaller packaging guidance for PaddleX 3.x:
-# PaddleX decides which optional OCR dependencies are available by inspecting
-# installed distribution metadata at runtime. A frozen app therefore needs the
-# metadata for every installed PaddleX dependency, not just paddlex itself.
-installed_dist_names = {
-    dist.metadata.get("Name")
-    for dist in importlib_metadata.distributions()
-    if dist.metadata.get("Name")
-}
-try:
-    paddlex_dep_names = set(paddlex.utils.deps.BASE_DEP_SPECS.keys())
-except Exception:
-    paddlex_dep_names = set()
-for dep_name in sorted(installed_dist_names & paddlex_dep_names):
-    try:
-        main_datas += copy_metadata(dep_name)
-    except Exception:
-        # Some editable/local distributions may not expose copyable metadata.
-        # Analysis will still discover their Python modules normally.
-        pass
-
-# Paddle/PaddleX load native runtime libraries dynamically. PyInstaller cannot
-# reliably infer every DLL from PaddleOCR imports, so include Paddle's dynamic
-# libraries explicitly (equivalent to the official --collect-binaries paddle).
-main_binaries = collect_dynamic_libs("paddle")
-
-main_hiddenimports = ["onnxruntime"]
+main_hiddenimports = [
+    "onnxruntime",
+    "cv2",
+    "numpy",
+    "pymupdf",
+    "fitz",
+    "pyclipper",
+    "yaml",
+    "openpyxl",
+    "PySide6.QtSvg",
+    "app.onnx_ocr_engine",
+]
 if (ROOT / "app" / "update_config_local.py").is_file():
     main_hiddenimports.append("app.update_config_local")
-main_hiddenimports += collect_submodules("paddleocr._pipelines")
-main_hiddenimports += collect_submodules("paddlex.inference")
+
+main_excludes = [
+    "paddleocr",
+    "paddlex",
+    "paddle",
+    "paddle.fluid",
+    "paddle.inference",
+    "paddle.base",
+    "paddle.nn",
+    "shapely",
+    "torch",
+    "torchvision",
+    "torchaudio",
+    "tensorflow",
+    "langchain",
+    "pytest",
+    "benchmarks",
+    "tests",
+    "tools",
+    "gold",
+]
 
 main_a = Analysis(
     [str(ROOT / "app" / "main.py")],
@@ -73,7 +147,7 @@ main_a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=main_excludes,
     noarchive=False,
 )
 main_pyz = PYZ(main_a.pure)
@@ -87,7 +161,7 @@ main_exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -95,6 +169,7 @@ main_exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=str(ICON) if ICON.is_file() else None,
+    version=main_version_info,
 )
 
 main_coll = COLLECT(
@@ -102,7 +177,7 @@ main_coll = COLLECT(
     main_a.binaries,
     main_a.datas,
     strip=False,
-    upx=True,
+    upx=False,
     upx_exclude=[],
     name="DocumentRegistry",
 )
@@ -110,16 +185,20 @@ main_coll = COLLECT(
 # Small standalone updater. It uses only the Python standard library and is built
 # as onefile so it can keep running after DocumentRegistry.exe and its _internal
 # directory are replaced.
+updater_hiddenimports = []
+if (ROOT / "app" / "update_config_local.py").is_file():
+    updater_hiddenimports.append("app.update_config_local")
+
 updater_a = Analysis(
     [str(ROOT / "app" / "updater_main.py")],
     pathex=[str(ROOT)],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    hiddenimports=updater_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=["PySide6", "paddleocr", "onnxruntime", "numpy", "openpyxl"],
+    excludes=["PySide6", "paddleocr", "paddlex", "paddle", "onnxruntime", "numpy", "openpyxl"],
     noarchive=False,
 )
 updater_pyz = PYZ(updater_a.pure)
@@ -134,7 +213,7 @@ updater_exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -142,4 +221,5 @@ updater_exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=str(ICON) if ICON.is_file() else None,
+    version=updater_version_info,
 )

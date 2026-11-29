@@ -11,6 +11,7 @@ from app.models import Request
 class FingerprintResult:
     sha256: str
     size_bytes: int
+    mtime_ns: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,14 +30,31 @@ class DocumentFingerprintService:
 
     def fingerprint(self, path: str | Path) -> FingerprintResult | None:
         candidate = Path(path)
+        try:
+            before_stat = candidate.stat()
+            size_before = int(before_stat.st_size)
+            mtime_before = int(before_stat.st_mtime_ns)
+        except OSError:
+            return None
         digest = self.documents.calculate_file_hash(candidate)
         if not digest:
             return None
         try:
-            size = int(candidate.stat().st_size)
+            after_stat = candidate.stat()
+            size_after = int(after_stat.st_size)
+            mtime_after = int(after_stat.st_mtime_ns)
         except OSError:
-            size = 0
-        return FingerprintResult(digest, size)
+            return None
+        if size_after != size_before or mtime_after != mtime_before:
+            return None
+        return FingerprintResult(digest, size_after, mtime_after)
+
+    @staticmethod
+    def _safe_size(path: str | Path) -> int:
+        try:
+            return int(Path(path).stat().st_size)
+        except OSError:
+            return 0
 
     def find_duplicate(
         self,
@@ -44,9 +62,20 @@ class DocumentFingerprintService:
         *,
         exclude_request_id: int | None = None,
         backfill_legacy: bool = True,
+        fingerprint: FingerprintResult | None = None,
+        sha256: str | None = None,
+        size_bytes: int | None = None,
     ) -> Request | None:
-        fp = self.fingerprint(path)
-        if fp is None:
+        if fingerprint is not None:
+            fp: FingerprintResult | None = fingerprint
+        elif sha256:
+            fp = FingerprintResult(
+                str(sha256).strip().lower(),
+                int(size_bytes) if size_bytes is not None else self._safe_size(path),
+            )
+        else:
+            fp = self.fingerprint(path)
+        if fp is None or not fp.sha256:
             return self.documents.find_duplicate_document(path, exclude_request_id=exclude_request_id)
 
         found = self.database.find_request_by_fingerprint(

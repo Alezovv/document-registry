@@ -22,7 +22,6 @@ from app.ui.export_controller import ExportController
 from app.ui.documents_page import DocumentsPage
 from app.ui.history_page import HistoryPage
 from app.ui.shahmatka_page import ShahmatkaPage
-
 from app.ui.import_controller import ImportController
 from app.ui.legacy_import_controller import LegacyImportController
 from app.ui.navigation_sidebar import NavigationSidebar
@@ -32,6 +31,7 @@ from app.ui.settings_page import SettingsPage
 from app.ui.styles import APP_STYLE
 from app.ui.toast import ToastNotification
 from app.ui.update_window_mixin import UpdateWindowMixin
+from app.ui.watch_folder_controller import WatchFolderController
 from app.ui.window_lifecycle_mixin import WindowLifecycleMixin
 logger = logging.getLogger(__name__)
 class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
@@ -48,9 +48,7 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
         self.auto_backup_path = self.paths.backups / "auto_registry_backup.zip"
         self.auto_backup_path.parent.mkdir(parents=True, exist_ok=True)
         self.settings_service = SettingsService(
-            self.paths.settings,
-            self.paths.documents,
-            runtime_root=self.paths.runtime,
+            self.paths.settings, self.paths.documents, runtime_root=self.paths.runtime
         )
         self.settings = self.settings_service.load()
         self.resource_profile = apply_performance_mode(self.settings.performance_mode).profile
@@ -63,9 +61,7 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             logger.info("После переноса приложения восстановлено ссылок на PDF: %s", repaired_paths)
         self.request_service = RequestService(self.database, self.document_service)
         self.backup_service = BackupService(self.database, self.document_service)
-        self.legacy_import_service = LegacyImportService(
-            self.database, self.document_service, self.backup_service
-        )
+        self.legacy_import_service = LegacyImportService(self.database, self.document_service, self.backup_service)
         self.export_service = ExportService()
         self.performance_diagnostics = PerformanceDiagnostics(self.resource_profile)
         self.diagnostics_service = DiagnosticsService(
@@ -73,12 +69,11 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             self.document_service,
             self.performance_diagnostics,
             paths=self.paths,
+            backup_service=self.backup_service,
         )
         self.diagnostics_controller = DiagnosticsController(
-            self.diagnostics_service,
-            self.paths.logs,
-            self.show_toast,
-            lambda: self.settings_page,
+            self.diagnostics_service, self.paths.logs, self.show_toast,
+            lambda: self.settings_page, ocr_busy_checker=lambda: self._is_ocr_busy_for_idle(self),
         )
         initial_page = getattr(self.settings, "last_page", "registry") or "registry"
         if initial_page not in VALID_PAGES:
@@ -87,6 +82,7 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
         self.page_widgets: dict[str, QWidget] = {}
         self.registry_page: RegistryPage | None = None
         self.documents_page: DocumentsPage | None = None
+        self.notes_page = None
         self.history_page: HistoryPage | None = None
         self.settings_page: SettingsPage | None = None
         self._init_lifecycle()
@@ -95,50 +91,46 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
         self.data_health_monitor.warning.connect(self.show_toast)
         self._setup_update_system()
         self._build_ui()
+        self._bind_sidebar_status_signals()
         self.setWindowTitle("Реестр запросов")
         self.setMinimumSize(1100, 650)
         self.setStyleSheet(APP_STYLE)
         self.show_page(self.current_page)
+        self.watch_folder_controller.refresh_now()
         QTimer.singleShot(900, self._show_deadline_summary)
-        QTimer.singleShot(2500, self._maybe_auto_backup)
+        self._auto_backup_timer = QTimer(self)
+        self._auto_backup_timer.setSingleShot(True)
+        self._auto_backup_timer.timeout.connect(self._maybe_auto_backup)
+        self._auto_backup_timer.start(120_000)
         self.search_index_controller = SearchIndexController(self.request_service, self.paths.data / "parser_cache", self)
     def _create_controllers(self):
         documents_dir = lambda: self.documents_dir
-        self.request_controller = RequestController(
-            self.request_service,
-            documents_dir,
-            parent=self,
-        )
+        self.request_controller = RequestController(self.request_service, documents_dir, parent=self)
         self.request_controller.changed.connect(self.load_requests)
         self.request_controller.toast_requested.connect(self.show_toast)
-        self.document_controller = DocumentController(
-            self.document_service,
-            self.request_service,
-            parent=self,
-        )
+        self.document_controller = DocumentController(self.document_service, self.request_service, parent=self)
         self.document_controller.changed.connect(self._refresh_after_document_change)
         self.document_controller.toast_requested.connect(self.show_toast)
         self.import_controller = ImportController(
-            self.request_service,
-            self.document_service,
-            documents_dir,
-            parent=self,
+            self.request_service, self.document_service, documents_dir,
+            parent=self, on_import_started=self._on_import_started,
         )
-        self.import_controller.finished.connect(lambda: self.show_page("registry"))
+        self.import_controller.finished.connect(self._on_import_finished)
+        self.import_controller.request_saved.connect(self._refresh_after_document_change)
         self.import_controller.toast_requested.connect(self.show_toast)
         self.export_controller = ExportController(self.export_service, parent=self)
         self.export_controller.toast_requested.connect(self.show_toast)
-
         self.backup_controller = BackupController(self.backup_service, parent=self)
         self.backup_controller.toast_requested.connect(self.show_toast)
         self.backup_controller.restored.connect(self._after_backup_restore)
         self.backup_controller.busy_changed.connect(self._backup_busy_changed)
-
-        self.legacy_import_controller = LegacyImportController(
-            self.legacy_import_service,
-            parent=self,
-            on_success=self._after_legacy_import,
+        self.legacy_import_controller = LegacyImportController(self.legacy_import_service, parent=self, on_success=self._after_legacy_import)
+        self.watch_folder_controller = WatchFolderController(
+            self.settings_service, self.database, cache_dir=self.paths.data / "parser_cache", parent=self
         )
+        self.watch_folder_controller.bind_window(self, self.import_controller, self.request_controller)
+        self._bind_ocr_idle_signals()
+        self.document_controller.changed.connect(self.watch_folder_controller.schedule_refresh)
     def _build_ui(self):
         central = QWidget(self)
         self.setCentralWidget(central)
@@ -162,7 +154,20 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
         if hasattr(self, "_toast_notifications"):
             ToastNotification._reposition(self)
 
+    def _on_import_finished(self):
+        if getattr(self, "_is_closing", False):
+            return
+        if self.current_page == "registry" and not self.import_controller.had_saved_in_session():
+            return
+        QTimer.singleShot(0, self._show_registry_after_import)
+
+    def _show_registry_after_import(self):
+        if not getattr(self, "_is_closing", False):
+            self.show_page("registry")
+
     def show_page(self, page: str):
+        if getattr(self, "current_page", None) == "notes" and page != "notes":
+            self._flush_notes_if_loaded()
         self.current_page = page
         self.sidebar.set_active(page)
         self._persist_last_page(page)
@@ -178,11 +183,14 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             self._refresh_page(page)
 
     def _persist_last_page(self, page: str):
-        if self.settings.last_page == page:
-            return
-        self.settings.last_page = page
         try:
-            self.settings_service.save(self.settings)
+            current = self.settings_service.load()
+            if current.last_page == page:
+                self.settings = current
+                return
+            current.last_page = page
+            self.settings_service.save(current)
+            self.settings = current
         except OSError:
             logger.exception("Не удалось сохранить последнюю открытую страницу")
 
@@ -197,6 +205,7 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             widget.export_requested.connect(self.export_controller.export_requests)
             widget.bulk_action_requested.connect(self._handle_bulk_action)
             widget.document_requested.connect(self.document_controller.open_document)
+            self.watch_folder_controller.bind_registry_page(widget, self.import_controller)
             self.registry_page = widget
             return widget
 
@@ -207,10 +216,15 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             widget.delete_requested.connect(self.document_controller.delete_document)
             self.documents_page = widget
             return widget
-
+        if page == "notes":
+            from app.ui.notes_page import NotesPage
+            widget = NotesPage(self.database, parent=self)
+            self.notes_page = widget
+            return widget
         if page == "history":
             widget = HistoryPage(self.request_service, parent=self)
             widget.request_restored.connect(self.load_requests)
+            widget.request_restored.connect(self.watch_folder_controller.schedule_refresh)
             widget.toast_requested.connect(self.show_toast)
             self.history_page = widget
             return widget
@@ -225,9 +239,14 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
                 performance_mode=self.settings.performance_mode,
                 auto_backup_path=self.auto_backup_path,
                 update_source_dir=self.settings.update_source_dir,
+                watch_folder_path=self.settings.watch_folder_path,
+                watch_ignored_count=len(self.settings.watch_folder_ignored_hashes),
                 parent=self,
             )
             widget.save_requested.connect(self.save_settings)
+            self.watch_folder_controller.bind_settings_page(
+                widget, lambda s: setattr(self, "settings", s)
+            )
             widget.backup_requested.connect(self.backup_controller.create_backup)
             widget.restore_requested.connect(self.backup_controller.restore_backup)
             widget.legacy_import_requested.connect(self.legacy_import_controller.start)
@@ -236,31 +255,34 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             widget.diagnostic_package_requested.connect(self.diagnostics_controller.create_package)
             widget.open_logs_requested.connect(self.diagnostics_controller.open_logs_folder)
             widget.copy_info_requested.connect(self.diagnostics_controller.copy_info)
+            widget.clear_ocr_cache_requested.connect(self.diagnostics_controller.clear_ocr_cache)
             self._bind_update_settings_page(widget)
             self.settings_page = widget
             return widget
 
-        
         if page == "shahmatka":
             widget = ShahmatkaPage(parent=self)
             self.shahmatka_page = widget
             return widget
-
         raise ValueError(f"Неизвестная страница: {page}")
-
     def _refresh_page(self, page: str):
         if page == "registry" and self.registry_page is not None:
             self.registry_page.refresh()
         elif page == "documents" and self.documents_page is not None:
             self.documents_page.refresh()
+        elif page == "notes" and self.notes_page is not None:
+            self.notes_page.refresh()
         elif page == "history" and self.history_page is not None:
             self.history_page.load_history()
         elif page == "settings" and self.settings_page is not None:
+            self.settings = self.settings_service.load()
             self.settings_page.set_values(
                 self.documents_dir,
                 self.confirm_delete_enabled,
                 self.settings.performance_mode,
                 self.settings.update_source_dir,
+                watch_folder_path=self.settings.watch_folder_path,
+                watch_ignored_count=len(self.settings.watch_folder_ignored_hashes),
             )
 
     def _edit_selected_request(self):
@@ -278,18 +300,14 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             confirm_delete=self.confirm_delete_enabled,
         )
 
-    def _maybe_auto_backup(self):
-        if getattr(self, "_is_closing", False):
-            return
-        try:
-            started = self.backup_controller.maybe_create_auto_backup(
-                self.auto_backup_path,
-                interval_days=7,
-            )
-            if started:
-                logger.info("Запущен еженедельный автобэкап: %s", self.auto_backup_path)
-        except Exception:
-            logger.exception("Не удалось запустить автоматический backup")
+    def _on_import_started(self):
+        self._cancel_ocr_idle_unload()
+        watch_ctrl = getattr(self, "watch_folder_controller", None)
+        if watch_ctrl is not None and hasattr(watch_ctrl, "cancel_prefetch"):
+            watch_ctrl.cancel_prefetch(wait_ms=0)
+        backup_ctrl = getattr(self, "backup_controller", None)
+        if backup_ctrl is not None and hasattr(backup_ctrl, "cancel_auto_backup"):
+            backup_ctrl.cancel_auto_backup()
 
     def _refresh_after_document_change(self):
         self.load_requests()
@@ -305,6 +323,8 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             self.history_page.load_history()
 
     def _show_deadline_summary(self):
+        if getattr(self, "_is_closing", False):
+            return
         try:
             overdue, due_today = self.request_service.get_deadline_summary()
         except Exception:
@@ -332,29 +352,19 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
         self.load_requests()
         if self.documents_page is not None:
             self.documents_page.refresh()
+        self._reload_notes_after_db_change()
         if self.history_page is not None:
             self.history_page.load_history()
         if self.settings_page is not None:
             self.settings_page.refresh_storage_info()
+        self.watch_folder_controller.refresh_now()
 
     def _after_legacy_import(self):
-        self.document_service.clear_caches()
-        self.document_service.repair_stored_document_paths()
-        self.load_requests()
-        if self.documents_page is not None:
-            self.documents_page.refresh()
-        if self.history_page is not None:
-            self.history_page.load_history()
-        if self.settings_page is not None:
-            self.settings_page.refresh_storage_info()
+        self._after_backup_restore()
         self.show_page("registry")
 
     def save_settings(
-        self,
-        folder: str,
-        confirm_delete: bool,
-        performance_mode: str,
-        update_source_dir: str = "",
+        self, folder: str, confirm_delete: bool, performance_mode: str, update_source_dir: str = ""
     ):
         folder = (folder or "").strip()
         if not folder:
@@ -365,15 +375,24 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             documents_dir = absolute_without_resolving(folder)
             documents_dir.mkdir(parents=True, exist_ok=True)
             previous_mode = self.settings.performance_mode
+            latest = self.settings_service.load()
+            watch_folder_path = (
+                self.settings_page.watch_folder_edit.text().strip()
+                if self.settings_page is not None and hasattr(self.settings_page, "watch_folder_edit")
+                else latest.watch_folder_path
+            )
             settings = AppSettings(
                 documents_dir=str(documents_dir),
                 confirm_delete=bool(confirm_delete),
                 last_page=self.current_page,
                 performance_mode=performance_mode,
                 update_source_dir=str(update_source_dir or "").strip(),
+                watch_folder_path=watch_folder_path,
+                watch_folder_ignored_hashes=list(latest.watch_folder_ignored_hashes),
             )
             self.settings_service.save(settings)
             self.settings = settings
+            self.watch_folder_controller.refresh_now()
             performance_result = apply_performance_mode(
                 settings.performance_mode,
                 current_profile=self.resource_profile,

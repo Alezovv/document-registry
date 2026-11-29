@@ -39,6 +39,11 @@ class SearchIndexBackfillWorker(QThread):
                     inspected = -1
                     return
             cache = ParserCache(self.cache_dir)
+            if not self.isInterruptionRequested():
+                try:
+                    cache.prune()
+                except OSError:
+                    pass
             after_id = 0
             while not self.isInterruptionRequested():
                 batch = self.request_service.database.get_requests_missing_ocr_text_page(

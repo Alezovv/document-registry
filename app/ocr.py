@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import logging
 import os
 import re
+import sys
 import threading
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable
 
 from app.app_paths import get_app_paths
-from app.resource_profile import resource_profile_from_environment
+from app.pymupdf_guard import open_pymupdf_document, pymupdf_call
+from app.resource_profile import (
+    detect_physical_cpu_count,
+    resolve_direct_onnx_workers,
+    resource_profile_from_environment,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +50,75 @@ class PageExtractResult(tuple):
         self.preparsed = preparsed or {}
 
 
+class _ShrinkageSessionProxy:
+    """Transparent InferenceSession proxy injecting CPU arena shrinkage RunOptions."""
+
+    def __init__(self, session: Any, run_options: Any) -> None:
+        object.__setattr__(self, "_session", session)
+        object.__setattr__(self, "_run_options", run_options)
+
+    def run(self, output_names, input_feed, run_options=None):
+        session = object.__getattribute__(self, "_session")
+        effective_options = (
+            object.__getattribute__(self, "_run_options")
+            if run_options is None
+            else run_options
+        )
+        return session.run(output_names, input_feed, run_options=effective_options)
+
+    def __getattr__(self, name: str):
+        return getattr(object.__getattribute__(self, "_session"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_session"), name, value)
+
+
+def _call_engine_predict(
+    engine,
+    image,
+    *,
+    retry_tuning: bool = False,
+    should_cancel=None,
+):
+    """Invoke engine.predict with only the keyword arguments supported by its signature."""
+    predict = engine.predict
+    candidate_kwargs: dict[str, Any] = {}
+    if retry_tuning:
+        candidate_kwargs.update(
+            {
+                "text_det_thresh": 0.25,
+                "text_det_box_thresh": 0.48,
+                "text_det_unclip_ratio": 2.0,
+                "text_rec_score_thresh": 0.18,
+            }
+        )
+    if should_cancel is not None:
+        candidate_kwargs["should_cancel"] = should_cancel
+
+    kwargs: dict[str, Any] = {}
+    if candidate_kwargs:
+        try:
+            sig = inspect.signature(predict)
+            accepts_var_kw = any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in sig.parameters.values()
+            )
+            if accepts_var_kw:
+                kwargs = candidate_kwargs
+            else:
+                kwargs = {
+                    name: value
+                    for name, value in candidate_kwargs.items()
+                    if name in sig.parameters
+                }
+        except (TypeError, ValueError):
+            kwargs = {}
+
+    return predict(image, **kwargs)
+
+
 class OCR:
+    _call_engine_predict = staticmethod(_call_engine_predict)
     # Ищем текст только на 1-й странице, это ускоряет работу в разы
     MAX_PAGES = 1
 
@@ -77,7 +152,7 @@ class OCR:
 
     _shared_ocr: Any | None = None
     _shared_models_dir: Path | None = None
-    _shared_engine_signature: tuple[int, bool] | None = None
+    _shared_engine_signature: tuple[int, int, bool, str] | None = None
     _engine_lock = threading.Lock()
 
     def __init__(self) -> None:
@@ -92,35 +167,28 @@ class OCR:
         self.retry_dpi = self.resource_profile.retry_dpi
         self.max_image_width = self.resource_profile.max_image_width
         self.max_image_height = self.resource_profile.max_image_height
-        available_cores = os.cpu_count() or 1
-        self.cpu_threads = self._compute_optimal_cpu_threads(
-            available_cores,
+        logical_cores = os.cpu_count() or 1
+        physical_cores = detect_physical_cpu_count(logical_cores)
+        self.cpu_threads, self.rec_workers = self._compute_optimal_cpu_and_rec_workers(
+            physical_cores,
             self.resource_profile.performance_mode,
-            worker_threads=getattr(self.resource_profile, "worker_threads", 1),
         )
 
     @staticmethod
+    def _compute_optimal_cpu_and_rec_workers(
+        available_cores: int, mode: str
+    ) -> tuple[int, int]:
+        """Select (cpu_threads, rec_workers) matching measured ONNX scaling."""
+        return resolve_direct_onnx_workers(available_cores, mode)
+
+    @classmethod
     def _compute_optimal_cpu_threads(
-        available_cores: int, mode: str, worker_threads: int = 1
+        cls, available_cores: int, mode: str
     ) -> int:
-        cores = max(1, int(available_cores or 1))
-        if mode == "economy":
-            return 1
-        if mode == "performance":
-            return min(4, max(2, cores - 1)) if cores > 1 else 1
-        if cores <= 2:
-            return 1
-        base_threads = min(max(1, int(worker_threads or 1)), max(1, cores - 1))
-        try:
-            from app.memory_metrics import system_memory_status
-            _total, avail = system_memory_status()
-            if avail and avail < 450 * 1024 * 1024:
-                return 1
-            if avail and avail < 600 * 1024 * 1024:
-                return min(2, base_threads)
-        except Exception:
-            pass
-        return base_threads
+        cpu_threads, _rec_workers = cls._compute_optimal_cpu_and_rec_workers(
+            available_cores, mode
+        )
+        return cpu_threads
 
     @staticmethod
     def _dynamic_memory_guard_allows_retry(economy_policy: bool) -> bool:
@@ -165,9 +233,29 @@ class OCR:
         tail_text = "\n".join(lines[tail_start:])
         return bool(cls._SIGNATURE_FIO_RE.search(tail_text))
 
+    @staticmethod
+    def _ocr_backend() -> str:
+        backend = os.environ.get("DOCUMENT_REGISTRY_OCR_BACKEND", "direct_onnx").strip().lower()
+        return backend or "direct_onnx"
+
     @property
-    def _engine_signature(self) -> tuple[int, bool]:
-        return (self.cpu_threads, self.resource_profile.memory_efficient_ocr)
+    def _effective_rec_workers(self) -> int:
+        raw_rw = os.environ.get("DOCUMENT_REGISTRY_DIRECT_ONNX_REC_WORKERS", "").strip()
+        if raw_rw:
+            try:
+                return max(1, min(4, int(raw_rw)))
+            except ValueError:
+                pass
+        return max(1, min(4, int(getattr(self, "rec_workers", 1) or 1)))
+
+    @property
+    def _engine_signature(self) -> tuple[int, int, bool, str]:
+        return (
+            self.cpu_threads,
+            self._effective_rec_workers,
+            self.resource_profile.memory_efficient_ocr,
+            self._ocr_backend(),
+        )
 
     @classmethod
     def reset_shared_engine(cls) -> bool:
@@ -191,22 +279,16 @@ class OCR:
     def _get_engine(self):
         """Load PaddleOCR once and reuse it while its runtime profile is unchanged."""
         signature = self._engine_signature
-        if (
-            OCR._shared_ocr is not None
-            and OCR._shared_models_dir == self.models_dir
-            and OCR._shared_engine_signature == signature
-        ):
-            return OCR._shared_ocr
-
-        # Import workers are sequential today, but the lock prevents an accidental
-        # second model copy if two callers ever reach lazy initialization together.
+        # Import workers are sequential today, but all cache reads and writes
+        # stay under _engine_lock so reset_shared_engine() cannot race with _get_engine().
         with OCR._engine_lock:
+            engine = OCR._shared_ocr
             if (
-                OCR._shared_ocr is not None
+                engine is not None
                 and OCR._shared_models_dir == self.models_dir
                 and OCR._shared_engine_signature == signature
             ):
-                return OCR._shared_ocr
+                return engine
 
             # A different performance mode means a different ONNX thread-pool/cache
             # configuration. Release the old session before creating the new one so
@@ -220,53 +302,103 @@ class OCR:
                 gc.collect()
             try:
                 self._validate_models()
-                from paddleocr import PaddleOCR
+                backend = self._ocr_backend()
+                if backend == "direct_onnx":
+                    from app.onnx_ocr_engine import DirectOnnxOcrEngine
 
-                common_kwargs = dict(
-                    text_detection_model_name="PP-OCRv5_mobile_det",
-                    text_detection_model_dir=str(self.det_model_dir),
-                    text_recognition_model_name="eslav_PP-OCRv5_mobile_rec",
-                    text_recognition_model_dir=str(self.rec_model_dir),
-                    text_recognition_batch_size=2,
-                    use_doc_orientation_classify=False,
-                    use_doc_unwarping=False,
-                    use_textline_orientation=False,
-                    engine="onnxruntime",
-                    device="cpu",
-                    engine_config={
-                        "intra_op_num_threads": self.cpu_threads,
-                        "inter_op_num_threads": 1,
-                        "execution_mode": "sequential",
-                        "log_severity_level": 3,
-                        "enable_cpu_mem_arena": not self.resource_profile.memory_efficient_ocr,
-                        "enable_mem_pattern": not self.resource_profile.memory_efficient_ocr,
-                    },
-                )
-                try:
-                    engine = PaddleOCR(
-                        **common_kwargs,
-                        text_det_limit_side_len=960,
-                        text_det_limit_type="max",
+                    rec_bs = int(os.environ.get("DOCUMENT_REGISTRY_DIRECT_ONNX_REC_BATCH_SIZE", "2") or 2)
+                    min_rw_raw = os.environ.get("DOCUMENT_REGISTRY_DIRECT_ONNX_MIN_REC_WIDTH", "").strip()
+                    min_rw = int(min_rw_raw) if min_rw_raw else None
+                    shrink_mode = os.environ.get("DOCUMENT_REGISTRY_DIRECT_ONNX_SHRINKAGE", "per_batch").strip().lower() or "per_batch"
+
+                    engine = DirectOnnxOcrEngine(
+                        self.det_model_dir,
+                        self.rec_model_dir,
+                        cpu_threads=self.cpu_threads,
+                        memory_efficient_ocr=self.resource_profile.memory_efficient_ocr,
+                        rec_batch_size=rec_bs,
+                        limit_side_len=960,
+                        limit_type="max",
+                        min_rec_width=min_rw,
+                        shrinkage_mode=shrink_mode,
+                        rec_workers=self._effective_rec_workers,
                     )
-                except TypeError:
-                    engine = PaddleOCR(**common_kwargs)
+                else:
+                    from paddleocr import PaddleOCR
 
-                try:
-                    if hasattr(engine, "paddlex_pipeline") and hasattr(engine.paddlex_pipeline, "_pipeline"):
-                        pipe = engine.paddlex_pipeline._pipeline
-                        if hasattr(pipe, "text_rec_model") and hasattr(pipe.text_rec_model, "batch_sampler"):
-                            pipe.text_rec_model.batch_sampler._batch_size = 2
-                except Exception:
-                    pass
+                    common_kwargs = dict(
+                        text_detection_model_name="PP-OCRv5_mobile_det",
+                        text_detection_model_dir=str(self.det_model_dir),
+                        text_recognition_model_name="eslav_PP-OCRv5_mobile_rec",
+                        text_recognition_model_dir=str(self.rec_model_dir),
+                        text_recognition_batch_size=2,
+                        use_doc_orientation_classify=False,
+                        use_doc_unwarping=False,
+                        use_textline_orientation=False,
+                        engine="onnxruntime",
+                        device="cpu",
+                        engine_config={
+                            "intra_op_num_threads": self.cpu_threads,
+                            "inter_op_num_threads": 1,
+                            "execution_mode": "sequential",
+                            "log_severity_level": 3,
+                            "enable_cpu_mem_arena": True,
+                            "enable_mem_pattern": not self.resource_profile.memory_efficient_ocr,
+                        },
+                    )
+                    try:
+                        engine = PaddleOCR(
+                            **common_kwargs,
+                            text_det_limit_side_len=960,
+                            text_det_limit_type="max",
+                        )
+                    except TypeError:
+                        engine = PaddleOCR(**common_kwargs)
+
+                    try:
+                        if hasattr(engine, "paddlex_pipeline") and hasattr(engine.paddlex_pipeline, "_pipeline"):
+                            pipe = engine.paddlex_pipeline._pipeline
+                            if hasattr(pipe, "text_rec_model") and hasattr(pipe.text_rec_model, "batch_sampler"):
+                                pipe.text_rec_model.batch_sampler._batch_size = 2
+                    except Exception:
+                        pass
+
+                    if self.resource_profile.memory_efficient_ocr:
+                        self._enable_arena_shrinkage(engine)
             except OCRError:
                 raise
             except Exception as error:
-                raise OCRError(f"Не удалось инициализировать PaddleOCR: {error}") from error
+                raise OCRError(f"Не удалось инициализировать локальный OCR (ONNX): {error}") from error
 
-            OCR._shared_ocr = engine
             OCR._shared_models_dir = self.models_dir
             OCR._shared_engine_signature = signature
+            OCR._shared_ocr = engine
             return engine
+
+    @staticmethod
+    def _enable_arena_shrinkage(engine: Any) -> bool:
+        """Attach CPU arena shrinkage RunOptions on memory-efficient profiles."""
+        try:
+            import onnxruntime as ort
+
+            run_options = ort.RunOptions()
+            run_options.add_run_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
+            pipe = getattr(getattr(engine, "paddlex_pipeline", None), "_pipeline", None)
+            if pipe is None:
+                logger.warning("ONNX arena shrinkage пропущен: недоступен paddlex_pipeline._pipeline")
+                return False
+            wrapped_any = False
+            for attr_name in ("text_rec_model", "text_det_model"):
+                model = getattr(pipe, attr_name, None)
+                runner = getattr(model, "runner", None)
+                session = getattr(runner, "session", None)
+                if session is not None and not isinstance(session, _ShrinkageSessionProxy):
+                    runner.session = _ShrinkageSessionProxy(session, run_options)
+                    wrapped_any = True
+            return wrapped_any
+        except Exception as exc:
+            logger.warning("Не удалось включить ONNX arena shrinkage: %s", exc)
+            return False
 
     def _validate_models(self) -> None:
         import os
@@ -302,6 +434,7 @@ class OCR:
         pdf_path: str | Path,
         progress_callback: Callable[[int, str], None] | None = None,
         sufficiency_check: Callable[[str, list[dict[str, Any]]], bool | tuple[bool, str]] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Теперь возвращает словарь с 'text' и 'blocks' (гео-координатами)"""
         pdf_path = Path(pdf_path)
@@ -311,14 +444,16 @@ class OCR:
         if pdf_path.suffix.lower() != ".pdf":
             raise OCRError("Поддерживаются только PDF-файлы.")
 
+        cm = open_pymupdf_document(pdf_path)
         try:
-            import pymupdf
-            document = pymupdf.open(str(pdf_path))
+            document = cm.__enter__()
         except Exception as error:
             raise OCRError(f"Не удалось открыть PDF:\n{error}") from error
 
+        exc_info: tuple[Any, Any, Any] = (None, None, None)
         try:
-            page_count = len(document)
+            with pymupdf_call():
+                page_count = len(document)
             if page_count == 0:
                 raise OCRError("PDF не содержит страниц.")
 
@@ -335,6 +470,8 @@ class OCR:
             page_index = 0
             final_preparsed: dict[str, Any] | None = None
             while page_index < len(page_indices):
+                if should_cancel is not None and should_cancel():
+                    raise InterruptedError("OCR interrupted")
                 source_index = page_indices[page_index]
                 current_page = source_index + 1
                 self._progress(
@@ -349,6 +486,7 @@ class OCR:
                     source_index,
                     signature_only=sig_only,
                     sufficiency_check=sufficiency_check,
+                    should_cancel=should_cancel,
                 )
                 text, blocks = page_res[0], page_res[1]
                 if page_index == 0:
@@ -385,8 +523,12 @@ class OCR:
             if len(page_indices) == 1 and final_preparsed:
                 out_data["_preparsed"] = final_preparsed
             return out_data
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
         finally:
-            document.close()
+            document = None
+            cm.__exit__(*exc_info)
 
     def _extract_page(
         self,
@@ -395,78 +537,98 @@ class OCR:
         *,
         signature_only: bool = False,
         sufficiency_check: Callable[[str, list[dict[str, Any]]], bool | tuple[bool, str]] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
-        page = document[page_index]
-
-        # 1. Пробуем извлечь нативный текст вместе с блоками (координатами)
-        page_rect = getattr(page, "rect", None)
-        pw_points = float(getattr(page_rect, "width", 0.0) or 0.0)
-        ph_points = float(getattr(page_rect, "height", 0.0) or 0.0)
-        if pw_points <= 0.0:
-            pw_points = 595.0
-        if ph_points <= 0.0:
-            ph_points = 842.0
-
-        base_scale = float(self.default_dpi) / 72.0
-        page_width = pw_points * base_scale
-        page_height = ph_points * base_scale
-
-        native_blocks: list[dict[str, Any]] = []
-        native_text_parts: list[str] = []
-        dict_ok = False
-
-        # Speed-up & Precision: extract line-level geometry via page.get_text("dict")
-        try:
-            text_dict = page.get_text("dict")
-            for b in text_dict.get("blocks", []):
-                if b.get("type") == 0:  # text block
-                    for line in b.get("lines", []):
-                        line_text = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
-                        if line_text:
-                            line_text = re.sub(r"[\xa0\u2000-\u200b\u202f\u205f\u3000]", " ", line_text)
-                            line_text = re.sub(r"[ \t]+", " ", line_text).strip()
-                            if line_text:
-                                native_text_parts.append(line_text)
-                                bbox = line.get("bbox", (0.0, 0.0, 0.0, 0.0))
-                                bx1 = float(bbox[0]) * base_scale
-                                by1 = float(bbox[1]) * base_scale
-                                bx2 = float(bbox[2]) * base_scale
-                                by2 = float(bbox[3]) * base_scale
-                                native_blocks.append({
-                                    "text": line_text,
-                                    "x1": bx1, "y1": by1, "x2": bx2, "y2": by2,
-                                    "center_y": (by1 + by2) / 2.0,
-                                    "height": max(1.0, by2 - by1),
-                                    "confidence": 1.0,
-                                    "page_index": page_index,
-                                    "page_width": page_width,
-                                    "page_height": page_height,
-                                    "source": "native",
-                                })
-            dict_ok = True
-        except Exception:
-            native_blocks.clear()
-            native_text_parts.clear()
-
-        # Fallback to get_text("blocks") only if dict extraction failed with an exception
-        if not dict_ok:
+        kwargs: dict[str, Any] = {
+            "signature_only": signature_only,
+            "sufficiency_check": sufficiency_check,
+        }
+        if should_cancel is not None:
             try:
-                native_blocks_raw = page.get_text("blocks")
-                for b in native_blocks_raw:
-                    if len(b) > 6 and b[6] == 0:  # text block
-                        raw_block_text = str(b[4] or "").strip()
-                        if raw_block_text:
-                            raw_block_text = re.sub(r"[\xa0\u2000-\u200b\u202f\u205f\u3000]", " ", raw_block_text)
-                            for block_line in raw_block_text.splitlines():
-                                block_line = re.sub(r"[ \t]+", " ", block_line).strip()
-                                if block_line:
-                                    native_text_parts.append(block_line)
-                                    bx1 = float(b[0]) * base_scale
-                                    by1 = float(b[1]) * base_scale
-                                    bx2 = float(b[2]) * base_scale
-                                    by2 = float(b[3]) * base_scale
+                sig = inspect.signature(self._extract_page_impl)
+                accepts_cancel = "should_cancel" in sig.parameters or any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD
+                    for param in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_cancel = False
+            if accepts_cancel:
+                kwargs["should_cancel"] = should_cancel
+        return self._extract_page_impl(document, page_index, **kwargs)
+
+    def _call_recognize_region(
+        self,
+        page,
+        norm_rect: tuple[float, float, float, float],
+        *,
+        dpi: int,
+        page_index: int,
+        enhance: bool,
+        should_cancel: Callable[[], bool] | None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        kwargs: dict[str, Any] = {
+            "dpi": dpi,
+            "page_index": page_index,
+            "enhance": enhance,
+        }
+        try:
+            sig = inspect.signature(self.recognize_region)
+            if "should_cancel" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["should_cancel"] = should_cancel
+        except (TypeError, ValueError):
+            pass
+        return self.recognize_region(page, norm_rect, **kwargs)
+
+    def _extract_page_impl(
+        self,
+        document,
+        page_index: int,
+        *,
+        signature_only: bool = False,
+        sufficiency_check: Callable[[str, list[dict[str, Any]]], bool | tuple[bool, str]] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        with pymupdf_call():
+            page = document[page_index]
+
+            # 1. Пробуем извлечь нативный текст вместе с блоками (координатами)
+            page_rect = getattr(page, "rect", None)
+            pw_points = float(getattr(page_rect, "width", 0.0) or 0.0)
+            ph_points = float(getattr(page_rect, "height", 0.0) or 0.0)
+            if pw_points <= 0.0:
+                pw_points = 595.0
+            if ph_points <= 0.0:
+                ph_points = 842.0
+
+            base_scale = self._effective_page_scale(page_rect, self.default_dpi)
+            page_width = pw_points * base_scale
+            page_height = ph_points * base_scale
+
+            native_blocks: list[dict[str, Any]] = []
+            native_text_parts: list[str] = []
+            dict_ok = False
+
+            # Speed-up & Precision: extract line-level geometry via page.get_text("dict")
+            try:
+                text_dict = page.get_text("dict")
+                for b in text_dict.get("blocks", []):
+                    if b.get("type") == 0:  # text block
+                        for line in b.get("lines", []):
+                            line_text = "".join(s.get("text", "") for s in line.get("spans", [])).strip()
+                            if line_text:
+                                line_text = re.sub(r"[\xa0\u2000-\u200b\u202f\u205f\u3000]", " ", line_text)
+                                line_text = re.sub(r"[ \t]+", " ", line_text).strip()
+                                if line_text:
+                                    native_text_parts.append(line_text)
+                                    bbox = line.get("bbox", (0.0, 0.0, 0.0, 0.0))
+                                    bx1 = float(bbox[0]) * base_scale
+                                    by1 = float(bbox[1]) * base_scale
+                                    bx2 = float(bbox[2]) * base_scale
+                                    by2 = float(bbox[3]) * base_scale
                                     native_blocks.append({
-                                        "text": block_line,
+                                        "text": line_text,
                                         "x1": bx1, "y1": by1, "x2": bx2, "y2": by2,
                                         "center_y": (by1 + by2) / 2.0,
                                         "height": max(1.0, by2 - by1),
@@ -476,8 +638,41 @@ class OCR:
                                         "page_height": page_height,
                                         "source": "native",
                                     })
+                dict_ok = True
             except Exception:
-                pass
+                native_blocks.clear()
+                native_text_parts.clear()
+
+            # Fallback to get_text("blocks") only if dict extraction failed with an exception
+            if not dict_ok:
+                try:
+                    native_blocks_raw = page.get_text("blocks")
+                    for b in native_blocks_raw:
+                        if len(b) > 6 and b[6] == 0:  # text block
+                            raw_block_text = str(b[4] or "").strip()
+                            if raw_block_text:
+                                raw_block_text = re.sub(r"[\xa0\u2000-\u200b\u202f\u205f\u3000]", " ", raw_block_text)
+                                for block_line in raw_block_text.splitlines():
+                                    block_line = re.sub(r"[ \t]+", " ", block_line).strip()
+                                    if block_line:
+                                        native_text_parts.append(block_line)
+                                        bx1 = float(b[0]) * base_scale
+                                        by1 = float(b[1]) * base_scale
+                                        bx2 = float(b[2]) * base_scale
+                                        by2 = float(b[3]) * base_scale
+                                        native_blocks.append({
+                                            "text": block_line,
+                                            "x1": bx1, "y1": by1, "x2": bx2, "y2": by2,
+                                            "center_y": (by1 + by2) / 2.0,
+                                            "height": max(1.0, by2 - by1),
+                                            "confidence": 1.0,
+                                            "page_index": page_index,
+                                            "page_width": page_width,
+                                            "page_height": page_height,
+                                            "source": "native",
+                                        })
+                except Exception:
+                    pass
 
         native_text = "\n".join(native_text_parts).strip()
         native_text = self._clean_text(self._normalize_ocr_text(native_text))
@@ -544,15 +739,18 @@ class OCR:
                 )
                 hybrid_blocks = list(native_blocks)
                 for region in native_regions:
+                    if should_cancel is not None and should_cancel():
+                        raise InterruptedError("OCR interrupted")
                     norm_rect = region.get("norm_rect")
                     if not norm_rect or len(norm_rect) != 4:
                         continue
-                    z_text, z_blocks = self.recognize_region(
+                    z_text, z_blocks = self._call_recognize_region(
                         page,
                         norm_rect,
                         dpi=self.retry_dpi,
                         page_index=page_index,
                         enhance=True,
+                        should_cancel=should_cancel,
                     )
                     if z_blocks:
                         hybrid_blocks = self._merge_zonal_blocks(hybrid_blocks, z_blocks, norm_rect)
@@ -619,14 +817,14 @@ class OCR:
         # render the bottom 55% first; fall back to full page only if empty/missing.
         if signature_only:
             sig_text, sig_blocks = self._ocr_page(
-                page, dpi=self.default_dpi, page_index=page_index, y_start_ratio=0.45
+                page, dpi=self.default_dpi, page_index=page_index, y_start_ratio=0.45, should_cancel=should_cancel
             )
             sig_text = self._clean_text(self._normalize_ocr_text(sig_text))
             if len(sig_text) >= 16 and self._has_signer_on_page(sig_text):
                 return PageExtractResult(sig_text, sig_blocks, None)
 
         # 2. Full-page OCR when native text layer is absent or poor quality.
-        text, blocks = self._ocr_page(page, dpi=self.default_dpi, page_index=page_index)
+        text, blocks = self._ocr_page(page, dpi=self.default_dpi, page_index=page_index, should_cancel=should_cancel)
         text = self._normalize_ocr_text(text)
         text = self._clean_text(text)
 
@@ -675,19 +873,25 @@ class OCR:
 
         # 3. Targeted Zonal Retry: when Pass 1 is not sufficient, re-OCR only the missing regions at 200 DPI
         re_check = None
+        upper_zonal_retried = False
         if not is_sufficient and suggested_regions and self.retry_dpi > self.default_dpi and allow_heavy_retry:
             merged_blocks = list(best_blocks)
             for region in suggested_regions:
+                if should_cancel is not None and should_cancel():
+                    raise InterruptedError("OCR interrupted")
                 norm_rect = region.get("norm_rect")
                 if not norm_rect or len(norm_rect) != 4:
                     continue
-                z_text, z_blocks = self.recognize_region(
+                z_text, z_blocks = self._call_recognize_region(
                     page,
                     norm_rect,
                     dpi=self.retry_dpi,
                     page_index=page_index,
                     enhance=True,
+                    should_cancel=should_cancel,
                 )
+                if region.get("field") in {"header_and_stamp", "incoming_stamp"}:
+                    upper_zonal_retried = True
                 if z_blocks:
                     merged_blocks = self._merge_zonal_blocks(merged_blocks, z_blocks, norm_rect)
 
@@ -743,13 +947,24 @@ class OCR:
         skip_heavy_retry = False
         if needs_retry:
             active_check = re_check if (re_check is not None) else check_res
+            curr_quality = self._quality_score(best_text)
+            curr_conf = self._average_confidence(best_blocks)
             skip_heavy, skip_reason, prep_from_check = self._should_skip_heavy_number_retry(
                 active_check,
                 best_text,
                 best_blocks,
-                quality=self._quality_score(best_text),
-                confidence=self._average_confidence(best_blocks),
+                quality=curr_quality,
+                confidence=curr_conf,
             )
+            if not skip_heavy and upper_zonal_retried and re_check is not None:
+                skip_heavy, skip_reason, prep_from_check = self._should_skip_heavy_after_upper_zonal_retry(
+                    re_check,
+                    best_text,
+                    best_blocks,
+                    quality=curr_quality,
+                    confidence=curr_conf,
+                    upper_zonal_retried=upper_zonal_retried,
+                )
             if skip_heavy:
                 skip_heavy_retry = True
                 final_preparsed = prep_from_check
@@ -765,7 +980,7 @@ class OCR:
             final_preparsed = None
             logger.info("Executing full-page fallback retry at %d DPI for page %d", self.retry_dpi, page_index + 1)
             retry_text, retry_blocks = self._ocr_page(
-                page, dpi=self.retry_dpi, enhance=True, retry_tuning=True, page_index=page_index
+                page, dpi=self.retry_dpi, enhance=True, retry_tuning=True, page_index=page_index, should_cancel=should_cancel
             )
             retry_text = self._normalize_ocr_text(retry_text)
             retry_text = self._clean_text(retry_text)
@@ -779,6 +994,8 @@ class OCR:
         if not is_sufficient and not skip_heavy_retry and best_score < self.ROTATION_RETRY_SCORE_THRESHOLD and allow_heavy_retry:
             final_preparsed = None
             for rotation_quarters in (1, 3):
+                if should_cancel is not None and should_cancel():
+                    raise InterruptedError("OCR interrupted")
                 rotated_text, rotated_blocks = self._ocr_page(
                     page,
                     dpi=self.retry_dpi,
@@ -786,6 +1003,7 @@ class OCR:
                     rotation_quarters=rotation_quarters,
                     retry_tuning=True,
                     page_index=page_index,
+                    should_cancel=should_cancel,
                 )
                 rotated_text = self._clean_text(self._normalize_ocr_text(rotated_text))
                 rotated_score = self._combined_ocr_score(
@@ -796,6 +1014,62 @@ class OCR:
                     best_text, best_blocks, best_score = rotated_text, rotated_blocks, rotated_score
 
         return PageExtractResult(best_text, best_blocks, final_preparsed)
+
+    @staticmethod
+    def _extract_check_metadata(active_check: Any) -> tuple[list[str] | None, Any]:
+        missing_reasons = getattr(active_check, "missing_reasons", None)
+        if missing_reasons is None and isinstance(active_check, tuple) and len(active_check) > 3:
+            missing_reasons = active_check[3]
+        eval_prep = getattr(active_check, "preparsed_fields", None)
+        if eval_prep is None and isinstance(active_check, tuple) and len(active_check) > 4:
+            eval_prep = active_check[4]
+        return missing_reasons, eval_prep
+
+    def _should_skip_heavy_after_upper_zonal_retry(
+        self,
+        active_check: Any,
+        text: str,
+        blocks: list[dict[str, Any]],
+        quality: float | None = None,
+        confidence: float | None = None,
+        *,
+        upper_zonal_retried: bool = False,
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Skip redundant full-page retry after upper-zone zonal retry on high-confidence scans."""
+        if not upper_zonal_retried:
+            return False, "upper_zonal_not_executed", None
+        if active_check is None:
+            return False, "no_active_check", None
+
+        missing_reasons, eval_prep = self._extract_check_metadata(active_check)
+        if not missing_reasons:
+            return False, "no_missing_reasons", None
+
+        allowed_upper_reasons = {"missing_or_unreliable_date", "missing_document_number"}
+        if not (set(missing_reasons) <= allowed_upper_reasons):
+            return False, f"non_upper_zone_missing_reasons:{missing_reasons}", None
+
+        curr_q = quality if quality is not None else self._quality_score(text)
+        curr_conf = confidence if confidence is not None else self._average_confidence(blocks)
+        if curr_q < 0.75:
+            return False, f"quality_below_upper_zonal_threshold:{curr_q:.3f}<0.75", None
+        if curr_conf is None or curr_conf < 0.85:
+            return False, f"confidence_below_upper_zonal_threshold:{curr_conf}", None
+
+        if isinstance(eval_prep, dict):
+            dept_str = str(eval_prep.get("from_department") or "").strip()
+            has_dept = len(dept_str) >= 4
+            has_signer = bool(eval_prep.get("from_person"))
+            subj_str = str(eval_prep.get("request_subject") or "").strip()
+            has_subject = len(subj_str) >= 10
+            if not (has_dept and has_signer and has_subject):
+                return False, "insufficient_body_or_header_fields", None
+
+        return (
+            True,
+            "skipping full-page retry after upper-zone zonal retry on high-confidence scan",
+            eval_prep if isinstance(eval_prep, dict) else None,
+        )
 
     def _should_skip_heavy_number_retry(
         self,
@@ -820,9 +1094,7 @@ class OCR:
         if active_check is None:
             return False, "no_active_check", {}
 
-        missing_reasons = getattr(active_check, "missing_reasons", None)
-        if missing_reasons is None and isinstance(active_check, tuple) and len(active_check) > 3:
-            missing_reasons = active_check[3]
+        missing_reasons, eval_prep = self._extract_check_metadata(active_check)
         if not missing_reasons:
             return False, "no_missing_reasons", {}
 
@@ -831,9 +1103,6 @@ class OCR:
             return False, f"multiple_or_other_missing_reasons:{missing_reasons}", {}
 
         # Preparsed fields
-        eval_prep = getattr(active_check, "preparsed_fields", None)
-        if eval_prep is None and isinstance(active_check, tuple) and len(active_check) > 4:
-            eval_prep = active_check[4]
         if not isinstance(eval_prep, dict):
             return False, "no_preparsed_fields", {}
 
@@ -878,6 +1147,7 @@ class OCR:
         page_index: int = 0,
         enhance: bool = True,
         retry_tuning: bool = True,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         """Perform high-resolution OCR on a sub-region directly rendered from the PDF.
 
@@ -888,25 +1158,28 @@ class OCR:
         """
         import pymupdf
 
-        page_rect = getattr(page, "rect", None)
-        if page_rect is None or page_rect.width <= 0 or page_rect.height <= 0:
-            return "", []
+        with pymupdf_call():
+            page_rect = getattr(page, "rect", None)
+            if page_rect is None or page_rect.width <= 0 or page_rect.height <= 0:
+                return "", []
 
-        pw, ph = float(page_rect.width), float(page_rect.height)
-        nx0, ny0, nx1, ny1 = norm_rect
-        nx0 = max(0.0, min(1.0, float(nx0)))
-        ny0 = max(0.0, min(1.0, float(ny0)))
-        nx1 = max(nx0 + 0.02, min(1.0, float(nx1)))
-        ny1 = max(ny0 + 0.02, min(1.0, float(ny1)))
+            pw, ph = float(page_rect.width), float(page_rect.height)
+            nx0, ny0, nx1, ny1 = norm_rect
+            nx0 = max(0.0, min(1.0, float(nx0)))
+            ny0 = max(0.0, min(1.0, float(ny0)))
+            nx1 = max(nx0 + 0.02, min(1.0, float(nx1)))
+            ny1 = max(ny0 + 0.02, min(1.0, float(ny1)))
 
-        # PDF point rectangle for PyMuPDF clip
-        clip_rect = pymupdf.Rect(nx0 * pw, ny0 * ph, nx1 * pw, ny1 * ph)
+            # PDF point rectangle for PyMuPDF clip
+            clip_rect = pymupdf.Rect(nx0 * pw, ny0 * ph, nx1 * pw, ny1 * ph)
 
-        scale = float(dpi) / 72.0
-        matrix = pymupdf.Matrix(scale, scale)
-        colorspace = getattr(pymupdf, "csGRAY", None)
-        pixmap = page.get_pixmap(matrix=matrix, colorspace=colorspace, alpha=False, clip=clip_rect)
-        image = self._pixmap_to_numpy(pixmap, keep_grayscale=True)
+            region_scale = self._effective_page_scale(clip_rect, dpi)
+            matrix = pymupdf.Matrix(region_scale, region_scale)
+            colorspace = getattr(pymupdf, "csGRAY", None)
+            pixmap = page.get_pixmap(matrix=matrix, colorspace=colorspace, alpha=False, clip=clip_rect)
+            image = self._pixmap_to_numpy(pixmap, keep_grayscale=True, copy=True)
+            del pixmap
+            pixmap = None
 
         if enhance:
             image = self._enhance_image_for_retry(image, keep_grayscale=True)
@@ -930,20 +1203,15 @@ class OCR:
                 del pixmap
                 pixmap = None
 
+        if should_cancel is not None and should_cancel():
+            raise InterruptedError("OCR interrupted")
         engine = self._get_engine()
-        if retry_tuning:
-            try:
-                results = engine.predict(
-                    predict_input,
-                    text_det_thresh=0.25,
-                    text_det_box_thresh=0.48,
-                    text_det_unclip_ratio=2.0,
-                    text_rec_score_thresh=0.18,
-                )
-            except TypeError:
-                results = engine.predict(predict_input)
-        else:
-            results = engine.predict(predict_input)
+        results = self._call_engine_predict(
+            engine,
+            predict_input,
+            retry_tuning=bool(retry_tuning),
+            should_cancel=should_cancel,
+        )
 
         raw_text, raw_blocks = self._extract_text(results)
         del results
@@ -955,8 +1223,8 @@ class OCR:
             del pixmap
             pixmap = None
 
-        base_scale = float(self.default_dpi) / 72.0
-        coord_scale = float(self.default_dpi) / float(dpi)
+        base_scale = self._effective_page_scale(page_rect, self.default_dpi)
+        coord_scale = base_scale / max(region_scale, 1e-9)
 
         clip_offset_x = float(clip_rect.x0) * base_scale
         clip_offset_y = float(clip_rect.y0) * base_scale
@@ -1071,6 +1339,7 @@ class OCR:
         page_index: int = 0,
         clip_ratio: float = 1.0,
         y_start_ratio: float = 0.0,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         image = None
         ocr_image = None
@@ -1078,12 +1347,19 @@ class OCR:
         pixmap = None
         results = None
         try:
-            pixmap = self._render_page(
-                page, dpi, clip_ratio=clip_ratio, y_start_ratio=y_start_ratio
-            )
+            with pymupdf_call():
+                pixmap = self._render_page(
+                    page, dpi, clip_ratio=clip_ratio, y_start_ratio=y_start_ratio
+                )
+                # Copy to an independent NumPy buffer inside PYMUPDF_LOCK and drop Pixmap
+                # before OpenCV/ONNX work so the lock is never held during inference.
+                image = self._pixmap_to_numpy(pixmap, keep_grayscale=True, copy=True)
+                del pixmap
+                pixmap = None
             # Speed-up 1: keep 1-channel grayscale array through crop, deskew, and enhance
-            image = self._pixmap_to_numpy(pixmap, keep_grayscale=True)
             if enhance:
+                if should_cancel is not None and should_cancel():
+                    raise InterruptedError("OCR interrupted")
                 image = self._enhance_image_for_retry(image, keep_grayscale=True)
             unrot_height, unrot_width = image.shape[:2]
             rotation_k = (rotation_quarters or 0) % 4
@@ -1092,7 +1368,11 @@ class OCR:
                 image = np.ascontiguousarray(np.rot90(image, k=rotation_k))
 
             rot_height, rot_width = image.shape[:2]
+            if should_cancel is not None and should_cancel():
+                raise InterruptedError("OCR interrupted")
             ocr_image, offset_x, offset_y = self._crop_margins(image)
+            if should_cancel is not None and should_cancel():
+                raise InterruptedError("OCR interrupted")
             ocr_image, deskew_angle = self._deskew_image(ocr_image)
             deskew_h, deskew_w = ocr_image.shape[:2]
 
@@ -1121,20 +1401,15 @@ class OCR:
                     del pixmap
                     pixmap = None
 
+            if should_cancel is not None and should_cancel():
+                raise InterruptedError("OCR interrupted")
             engine = self._get_engine()
-            if retry_tuning:
-                try:
-                    results = engine.predict(
-                        predict_input,
-                        text_det_thresh=0.25,
-                        text_det_box_thresh=0.48,
-                        text_det_unclip_ratio=2.0,
-                        text_rec_score_thresh=0.18,
-                    )
-                except TypeError:
-                    results = engine.predict(predict_input)
-            else:
-                results = engine.predict(predict_input)
+            results = self._call_engine_predict(
+                engine,
+                predict_input,
+                retry_tuning=bool(retry_tuning),
+                should_cancel=should_cancel,
+            )
             text, blocks = self._extract_text(results)
             del results
             results = None
@@ -1212,9 +1487,11 @@ class OCR:
                 block["page_height"] = final_page_h
                 block["source"] = "ocr"
             return text, blocks
+        except InterruptedError:
+            raise
         except Exception as error:
             raise OCRError(
-                f"Ошибка распознавания страницы через PaddleOCR:\n{error}") from error
+                f"Ошибка распознавания страницы через OCR:\n{error}") from error
         finally:
             if results is not None:
                 del results
@@ -1348,21 +1625,9 @@ class OCR:
         except Exception:
             return image, 0.0
 
-    def _render_page(self, page, dpi: int, clip_ratio: float = 1.0, y_start_ratio: float = 0.0):
-        import pymupdf
-
-        scale = dpi / 72.0
-        rect = getattr(page, "rect", None)
-        clip = None
-        if (clip_ratio < 1.0 or y_start_ratio > 0.0) and rect is not None:
-            clip = pymupdf.Rect(
-                0,
-                rect.height * max(0.0, y_start_ratio),
-                rect.width,
-                rect.height * min(1.0, clip_ratio),
-            )
-
-        target_rect = clip if clip is not None else rect
+    def _effective_page_scale(self, target_rect, dpi: int | float) -> float:
+        """Compute PyMuPDF zoom factor clamped to configured max image bounds."""
+        scale = float(dpi) / 72.0
         if (
             target_rect is not None
             and getattr(target_rect, "width", 0.0) > 0.0
@@ -1378,26 +1643,44 @@ class OCR:
                 safe_max_h / max(1.0, est_h),
             )
             scale *= resize_factor
+        return scale
 
-        matrix = pymupdf.Matrix(scale, scale)
-        colorspace = getattr(pymupdf, "csGRAY", None)
-        pixmap = page.get_pixmap(matrix=matrix, colorspace=colorspace, alpha=False, clip=clip)
+    def _render_page(self, page, dpi: int, clip_ratio: float = 1.0, y_start_ratio: float = 0.0):
+        import pymupdf
 
-        width, height = pixmap.width, pixmap.height
-        resize_factor = min(1.0, self.max_image_width / max(1, width), self.max_image_height / max(1, height))
-        if resize_factor < 1.0:
-            resized_scale = scale * resize_factor
-            matrix = pymupdf.Matrix(resized_scale, resized_scale)
-            # Drop the first rendered page before requesting the resized one;
-            # assigning directly would keep both Pixmaps alive during the
-            # second render call because its right-hand side is evaluated first.
-            del pixmap
+        with pymupdf_call():
+            rect = getattr(page, "rect", None)
+            clip = None
+            if (clip_ratio < 1.0 or y_start_ratio > 0.0) and rect is not None:
+                clip = pymupdf.Rect(
+                    0,
+                    rect.height * max(0.0, y_start_ratio),
+                    rect.width,
+                    rect.height * min(1.0, clip_ratio),
+                )
+
+            target_rect = clip if clip is not None else rect
+            scale = self._effective_page_scale(target_rect, dpi)
+
+            matrix = pymupdf.Matrix(scale, scale)
+            colorspace = getattr(pymupdf, "csGRAY", None)
             pixmap = page.get_pixmap(matrix=matrix, colorspace=colorspace, alpha=False, clip=clip)
 
-        return pixmap
+            width, height = pixmap.width, pixmap.height
+            resize_factor = min(1.0, self.max_image_width / max(1, width), self.max_image_height / max(1, height))
+            if resize_factor < 1.0:
+                resized_scale = scale * resize_factor
+                matrix = pymupdf.Matrix(resized_scale, resized_scale)
+                # Drop the first rendered page before requesting the resized one;
+                # assigning directly would keep both Pixmaps alive during the
+                # second render call because its right-hand side is evaluated first.
+                del pixmap
+                pixmap = page.get_pixmap(matrix=matrix, colorspace=colorspace, alpha=False, clip=clip)
+
+            return pixmap
 
     @staticmethod
-    def _pixmap_to_numpy(pixmap, *, keep_grayscale: bool = False):
+    def _pixmap_to_numpy(pixmap, *, keep_grayscale: bool = False, copy: bool = False):
         import cv2
         import numpy as np
 
@@ -1408,12 +1691,12 @@ class OCR:
         if pixmap.n == 1:
             image = image.reshape(pixmap.height, pixmap.width)
             if not keep_grayscale:
-                image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-            return image
+                return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+            return np.array(image, copy=True) if copy else image
         image = image.reshape(pixmap.height, pixmap.width, pixmap.n)
         if pixmap.n == 4:
             image = image[:, :, :3]
-        return image
+        return np.array(image, copy=True) if copy else image
 
     @staticmethod
     def _enhance_image_for_retry(image, *, keep_grayscale: bool = False):

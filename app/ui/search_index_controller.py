@@ -18,13 +18,18 @@ class SearchIndexController(QObject):
         self.request_service = request_service
         self.cache_dir = Path(cache_dir)
         self.worker: SearchIndexBackfillWorker | None = None
+        self._stopped = False
         app = QCoreApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self.shutdown)
-        QTimer.singleShot(9000, self.start)
+        self._startup_timer = QTimer(self)
+        self._startup_timer.setSingleShot(True)
+        self._startup_timer.setInterval(9000)
+        self._startup_timer.timeout.connect(self.start)
+        self._startup_timer.start()
 
     def start(self):
-        if self.worker is not None:
+        if self._stopped or self.worker is not None:
             return
         worker = SearchIndexBackfillWorker(self.request_service, self.cache_dir, parent=self)
         self.worker = worker
@@ -40,11 +45,16 @@ class SearchIndexController(QObject):
                 inspected,
             )
         self.worker = None
-        if inspected < 0:
+        if not self._stopped and inspected < 0:
             # Economy mode postpones maintenance while OCR/backup is active.
             QTimer.singleShot(60000, self.start)
 
     def shutdown(self):
+        self._stopped = True
+        try:
+            self._startup_timer.stop()
+        except Exception:
+            pass
         worker = self.worker
         if worker is not None and worker.isRunning():
             worker.requestInterruption()

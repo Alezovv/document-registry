@@ -129,11 +129,11 @@ class ShahmatkaPage(QWidget):
 
         # Header
         header = QLabel("Создание шахматки")
-        header.setStyleSheet("font-size: 24px; font-weight: bold; color: #0F172A;")
+        header.setStyleSheet("font-size: 26px; font-weight: 750; color: #0F172A; letter-spacing: -0.3px;")
         layout.addWidget(header)
 
         description = QLabel("Сгенерировать Excel файл (А4, альбомная ориентация) для распечатки.")
-        description.setStyleSheet("color: #64748B; font-size: 14px;")
+        description.setStyleSheet("color: #64748B; font-size: 13px; font-weight: 500;")
         layout.addWidget(description)
 
         # Form

@@ -10,6 +10,8 @@ import platform
 class ProcessMemoryInfo:
     current_bytes: int
     peak_bytes: int
+    working_set_bytes: int = 0
+    private_bytes: int = 0
 
 
 def system_memory_status() -> tuple[int, int]:
@@ -81,9 +83,20 @@ def process_memory_info() -> ProcessMemoryInfo:
             counters = PROCESS_MEMORY_COUNTERS_EX()
             counters.cb = ctypes.sizeof(counters)
             if get_memory_info(handle, ctypes.byref(counters), counters.cb):
-                current = int(counters.WorkingSetSize or counters.PrivateUsage or 0)
-                peak = int(counters.PeakWorkingSetSize or current)
-                return ProcessMemoryInfo(current, max(current, peak))
+                working_set = int(counters.WorkingSetSize or 0)
+                private = int(counters.PrivateUsage or 0)
+                current = max(working_set, private)
+                peak = max(
+                    current,
+                    int(counters.PeakWorkingSetSize or 0),
+                    int(counters.PeakPagefileUsage or 0),
+                )
+                return ProcessMemoryInfo(
+                    current,
+                    peak,
+                    working_set_bytes=working_set,
+                    private_bytes=private,
+                )
 
         proc_statm = "/proc/self/statm"
         current = 0
@@ -95,7 +108,13 @@ def process_memory_info() -> ProcessMemoryInfo:
         import resource
         peak_raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
         peak = peak_raw if platform.system() == "Darwin" else peak_raw * 1024
-        return ProcessMemoryInfo(max(0, current), max(current, peak))
+        safe_current = max(0, current)
+        return ProcessMemoryInfo(
+            safe_current,
+            max(safe_current, peak),
+            working_set_bytes=safe_current,
+            private_bytes=0,
+        )
     except (AttributeError, OSError, ValueError, ImportError):
         return ProcessMemoryInfo(0, 0)
 
@@ -114,23 +133,5 @@ def trim_process_working_set() -> bool:
         handle = kernel32.GetCurrentProcess()
         minus_one = ctypes.c_size_t(-1).value
         return bool(kernel32.SetProcessWorkingSetSize(handle, minus_one, minus_one))
-    except (AttributeError, OSError, ValueError):
-        return False
-
-
-def set_process_below_normal_priority(below_normal: bool = True) -> bool:
-    """Temporarily set Windows process priority to BELOW_NORMAL during heavy OCR."""
-    if platform.system() != "Windows":
-        return False
-    try:
-        from ctypes import wintypes
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.GetCurrentProcess.argtypes = []
-        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
-        kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        kernel32.SetPriorityClass.restype = wintypes.BOOL
-        handle = kernel32.GetCurrentProcess()
-        priority_class = 0x00004000 if below_normal else 0x00000020
-        return bool(kernel32.SetPriorityClass(handle, priority_class))
     except (AttributeError, OSError, ValueError):
         return False
