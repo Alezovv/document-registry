@@ -173,6 +173,11 @@ class WindowLifecycleMixin:
         diagnostics = getattr(self, "ocr_diagnostics_controller", None)
         tasks.append(("диагностика OCR", getattr(diagnostics, "_thread", None)))
 
+        diag_center = getattr(self, "diagnostics_controller", None)
+        tasks.append(("проверка целостности данных", getattr(diag_center, "_integrity_worker", None)))
+        for stale_worker in getattr(diag_center, "_stale_integrity_workers", ()) or ():
+            tasks.append(("проверка целостности данных", stale_worker))
+
         backup = getattr(self, "backup_controller", None)
         tasks.append(("резервное копирование", getattr(backup, "worker", None)))
 
@@ -266,6 +271,58 @@ class WindowLifecycleMixin:
                 if not self._auto_backup_timer.isActive():
                     self._auto_backup_timer.start()
 
+    @staticmethod
+    def _restore_window_subsystems(window) -> None:
+        """Re-enable background timers/controllers after aborted shutdown or update hand-off."""
+        window._is_closing = False
+        for name in ("import_controller", "request_controller"):
+            controller = getattr(window, name, None)
+            if controller is not None and hasattr(controller, "_is_closing"):
+                controller._is_closing = False
+        watch_ctrl = getattr(window, "watch_folder_controller", None)
+        if watch_ctrl is not None:
+            try:
+                watch_ctrl._stopped = False
+                if hasattr(watch_ctrl, "refresh_now"):
+                    watch_ctrl.refresh_now()
+            except Exception:
+                pass
+        health_monitor = getattr(window, "data_health_monitor", None)
+        if health_monitor is not None:
+            try:
+                health_monitor._stopped = False
+                monitor_timer = getattr(health_monitor, "timer", None)
+                if monitor_timer is not None:
+                    monitor_timer.start()
+            except Exception:
+                pass
+        search_ctrl = getattr(window, "search_index_controller", None)
+        if search_ctrl is not None and hasattr(search_ctrl, "_stopped"):
+            try:
+                search_ctrl._stopped = False
+            except Exception:
+                pass
+        update_timer = getattr(window, "_update_timer", None)
+        if update_timer is not None:
+            try:
+                update_timer.start()
+            except Exception:
+                pass
+        update_ctrl = getattr(window, "update_controller", None)
+        if update_ctrl is not None and hasattr(update_ctrl, "_stopped"):
+            update_ctrl._stopped = False
+        auto_backup_timer = getattr(window, "_auto_backup_timer", None)
+        if auto_backup_timer is not None:
+            try:
+                auto_backup_timer.setSingleShot(True)
+                auto_backup_timer.start(120_000)
+            except Exception:
+                pass
+
+    def _restore_background_subsystems(self) -> None:
+        """Re-enable background timers/controllers after aborted shutdown or update hand-off."""
+        WindowLifecycleMixin._restore_window_subsystems(self)
+
     def closeEvent(self, event):
         """Cleanly close all dialogs and terminate/interrupt background tasks."""
         # When the updater hand-off has successfully completed (the updater
@@ -331,8 +388,18 @@ class WindowLifecycleMixin:
             )
             return
 
+        if not closing_for_update and not self._flush_notes_if_loaded():
+            event.ignore()
+            QMessageBox.warning(
+                self,
+                "Заметки не сохранены",
+                "Не удалось сохранить изменения в заметках. Сохраните данные или проверьте доступ к базе данных перед закрытием.",
+            )
+            return
+
         self._is_closing = True
-        self._flush_notes_if_loaded()
+        if closing_for_update:
+            self._flush_notes_if_loaded()
 
         # 1. Close import controller dialogs and stop OCR workers
         if hasattr(self, "import_controller") and self.import_controller is not None:
@@ -348,13 +415,19 @@ class WindowLifecycleMixin:
             except Exception:
                 logger.exception("Ошибка при закрытии диалогов request_controller")
 
-        # 3. Stop OCR diagnostics thread if running
+        # 3. Stop OCR diagnostics thread and integrity check worker if running
         if hasattr(self, "ocr_diagnostics_controller") and self.ocr_diagnostics_controller is not None:
             try:
                 thread = getattr(self.ocr_diagnostics_controller, "_thread", None)
                 if thread is not None and thread.isRunning():
                     thread.requestInterruption()
                     thread.wait(2000)
+            except Exception:
+                pass
+        if hasattr(self, "diagnostics_controller") and self.diagnostics_controller is not None:
+            try:
+                if hasattr(self.diagnostics_controller, "_stop_integrity_worker"):
+                    self.diagnostics_controller._stop_integrity_worker()
             except Exception:
                 pass
 
@@ -478,44 +551,7 @@ class WindowLifecycleMixin:
                 )
                 event.accept()
                 return
-            self._is_closing = False
-            for name in ("import_controller", "request_controller"):
-                controller = getattr(self, name, None)
-                if controller is not None and hasattr(controller, "_is_closing"):
-                    controller._is_closing = False
-            watch_ctrl = getattr(self, "watch_folder_controller", None)
-            if watch_ctrl is not None:
-                try:
-                    watch_ctrl._stopped = False
-                    if hasattr(watch_ctrl, "refresh_now"):
-                        watch_ctrl.refresh_now()
-                except Exception:
-                    pass
-            health_monitor = getattr(self, "data_health_monitor", None)
-            if health_monitor is not None:
-                try:
-                    health_monitor._stopped = False
-                    monitor_timer = getattr(health_monitor, "timer", None)
-                    if monitor_timer is not None:
-                        monitor_timer.start()
-                except Exception:
-                    pass
-            update_timer = getattr(self, "_update_timer", None)
-            if update_timer is not None:
-                try:
-                    update_timer.start()
-                except Exception:
-                    pass
-            update_ctrl = getattr(self, "update_controller", None)
-            if update_ctrl is not None and hasattr(update_ctrl, "_stopped"):
-                update_ctrl._stopped = False
-            auto_backup_timer = getattr(self, "_auto_backup_timer", None)
-            if auto_backup_timer is not None:
-                try:
-                    auto_backup_timer.setSingleShot(True)
-                    auto_backup_timer.start(120_000)
-                except Exception:
-                    pass
+            WindowLifecycleMixin._restore_window_subsystems(self)
             event.ignore()
             details = ", ".join(dict.fromkeys(still_running))
             QMessageBox.information(

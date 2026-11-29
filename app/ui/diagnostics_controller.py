@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 from pathlib import Path
 from typing import Callable
@@ -7,9 +8,10 @@ from typing import Callable
 from PySide6.QtCore import QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QMessageBox
+from shiboken6 import isValid
 
 from app import __version__
-from app.diagnostics_service import DiagnosticResult, DiagnosticsService
+from app.diagnostics_service import DiagnosticResult, DiagnosticsService, IntegrityCheckCancelled
 from app.parser_cache import ParserCache
 from app.update_service import UpdateService
 from app.ui.diagnostics_dialog import DiagnosticsDialog
@@ -20,16 +22,33 @@ logger = logging.getLogger(__name__)
 class _IntegrityCheckWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
+    cancelled = Signal()
 
-    def __init__(self, runner: Callable[[], DiagnosticResult], parent=None):
+    def __init__(self, runner: Callable[..., DiagnosticResult], parent=None):
         super().__init__(parent)
         self._runner = runner
 
     def run(self) -> None:
         try:
-            result = self._runner()
+            try:
+                params = inspect.signature(self._runner).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "should_cancel" in params:
+                result = self._runner(should_cancel=self.isInterruptionRequested)
+            else:
+                result = self._runner()
+        except IntegrityCheckCancelled:
+            self.cancelled.emit()
+            return
         except Exception as error:
+            if self.isInterruptionRequested():
+                self.cancelled.emit()
+                return
             self.failed.emit(str(error))
+            return
+        if self.isInterruptionRequested():
+            self.cancelled.emit()
             return
         self.completed.emit(result)
 
@@ -51,6 +70,7 @@ class DiagnosticsController:
         self.settings_page_provider = settings_page_provider
         self.ocr_busy_checker = ocr_busy_checker
         self._integrity_worker: _IntegrityCheckWorker | None = None
+        self._stale_integrity_workers: list[_IntegrityCheckWorker] = []
 
     def _set_message(self, message: str, ok: bool) -> None:
         page = self.settings_page_provider()
@@ -71,21 +91,38 @@ class DiagnosticsController:
         dialog.install_ui_test_requested.connect(self.test_install_window)
         dialog.rebuild_search_requested.connect(self.rebuild_search_index)
         dialog.duplicate_scan_requested.connect(self.scan_duplicates)
+        dialog.finished.connect(self._cancel_integrity_worker)
         try:
             dialog.exec()
         finally:
             self._stop_integrity_worker()
             dialog.deleteLater()
 
+    def _cancel_integrity_worker(self, *_args) -> None:
+        worker = self._integrity_worker
+        if worker is not None:
+            try:
+                worker.requestInterruption()
+            except RuntimeError:
+                pass
+
     def _stop_integrity_worker(self) -> None:
         worker = self._integrity_worker
         if worker is not None:
             try:
+                worker.requestInterruption()
                 if worker.isRunning():
                     worker.wait(5000)
+                if worker.isRunning():
+                    # Do not drop or deleteLater() a still-running QThread;
+                    # its finished signal handler will clean it up safely.
+                    if worker not in self._stale_integrity_workers:
+                        self._stale_integrity_workers.append(worker)
+                    return
             except RuntimeError:
                 pass
-            self._integrity_worker = None
+            if self._integrity_worker is worker:
+                self._integrity_worker = None
 
     def verify_data_integrity(self, dialog: DiagnosticsDialog | None = None) -> None:
         if self._integrity_worker is not None:
@@ -94,31 +131,40 @@ class DiagnosticsController:
                     return
             except RuntimeError:
                 self._integrity_worker = None
-        if dialog is not None and hasattr(dialog, "set_integrity_busy"):
+        if dialog is not None and isValid(dialog) and hasattr(dialog, "set_integrity_busy"):
             dialog.set_integrity_busy(True)
 
-        worker = _IntegrityCheckWorker(self.service.verify_data_integrity, parent=dialog)
+        # Keep QThread parent detached from the modal dialog so closing the dialog
+        # cannot destroy a running QThread C++ object underneath Python/Qt.
+        worker = _IntegrityCheckWorker(self.service.verify_data_integrity, parent=None)
         self._integrity_worker = worker
 
-        def _cleanup() -> None:
-            if self._integrity_worker is worker:
-                self._integrity_worker = None
-            if dialog is not None:
+        def _reset_dialog_busy() -> None:
+            if dialog is not None and isValid(dialog) and hasattr(dialog, "set_integrity_busy"):
                 try:
-                    if hasattr(dialog, "set_integrity_busy"):
-                        dialog.set_integrity_busy(False)
+                    dialog.set_integrity_busy(False)
                 except RuntimeError:
                     pass
+
+        def _on_finished() -> None:
+            if self._integrity_worker is worker:
+                self._integrity_worker = None
+            if worker in self._stale_integrity_workers:
+                self._stale_integrity_workers.remove(worker)
+            _reset_dialog_busy()
             try:
                 worker.deleteLater()
             except RuntimeError:
                 pass
 
+        def _on_cancelled() -> None:
+            _reset_dialog_busy()
+
         def _on_completed(result: DiagnosticResult) -> None:
-            _cleanup()
+            _reset_dialog_busy()
             self._set_message(result.summary, result.ok)
             self.toast("Проверка целостности", result.summary, "success" if result.ok else "warning")
-            parent_widget = dialog if dialog is not None else self.settings_page_provider()
+            parent_widget = dialog if (dialog is not None and isValid(dialog)) else self.settings_page_provider()
             report_body = result.details or result.summary
             try:
                 if result.ok:
@@ -129,11 +175,11 @@ class DiagnosticsController:
                 logger.debug("Не удалось показать отчёт целостности", exc_info=True)
 
         def _on_failed(message: str) -> None:
-            _cleanup()
+            _reset_dialog_busy()
             err_msg = f"Не удалось проверить целостность данных: {message}"
             self._set_message(err_msg, False)
             self.toast("Проверка целостности", err_msg, "warning")
-            parent_widget = dialog if dialog is not None else self.settings_page_provider()
+            parent_widget = dialog if (dialog is not None and isValid(dialog)) else self.settings_page_provider()
             try:
                 QMessageBox.warning(parent_widget, "Целостность данных", err_msg)
             except Exception:
@@ -141,6 +187,8 @@ class DiagnosticsController:
 
         worker.completed.connect(_on_completed)
         worker.failed.connect(_on_failed)
+        worker.cancelled.connect(_on_cancelled)
+        worker.finished.connect(_on_finished)
         worker.start()
 
     def rebuild_search_index(self) -> None:

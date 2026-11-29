@@ -112,7 +112,7 @@ def resolve_direct_onnx_workers(available_cores: int, mode: str) -> tuple[int, i
     """Return default (intra_op_threads, rec_workers) for DirectOnnxOcrEngine."""
     cores = max(1, int(available_cores or 1))
     norm_mode = normalize_performance_mode(mode)
-    if cores <= 2:
+    if norm_mode == "economy" or cores <= 2:
         return 1, 1
     if norm_mode == "performance":
         if cores >= 6:

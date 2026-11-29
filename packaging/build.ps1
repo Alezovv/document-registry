@@ -86,6 +86,25 @@ function Require-File([string]$Path, [string]$Label) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "Missing ${Label}: $Path"
     }
+    if ([System.IO.Path]::GetExtension($Path).ToLowerInvariant() -eq ".onnx") {
+        $FileInfo = Get-Item -LiteralPath $Path
+        $LfsPrefix = "version https://git-lfs.github.com/spec/v1"
+        $Stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $Buf = New-Object byte[] 64
+            $ReadCount = $Stream.Read($Buf, 0, $Buf.Length)
+            $Header = [System.Text.Encoding]::ASCII.GetString($Buf, 0, $ReadCount)
+        }
+        finally {
+            $Stream.Dispose()
+        }
+        if ($Header.StartsWith($LfsPrefix)) {
+            throw "ONNX file is a Git LFS pointer instead of model weights (${Label}): $Path. Run 'git lfs pull' first."
+        }
+        if ($FileInfo.Length -le 10240) {
+            throw "ONNX file is unexpectedly small ($($FileInfo.Length) bytes) (${Label}): $Path"
+        }
+    }
 }
 
 
@@ -284,6 +303,12 @@ function Write-PublicUpdateManifest(
     if ($null -ne $RemoteManifest) {
         Add-ManifestEntriesToHistory $RemoteManifest $PreviousEntriesByVersion $PublishVersion
     }
+    elseif (-not [string]::IsNullOrWhiteSpace($GoogleDriveFileId) -and -not [string]::IsNullOrWhiteSpace($DriveManifestFileId)) {
+        if ($PreviousEntriesByVersion.Count -eq 0) {
+            throw "Could not fetch live manifest.json from Google Drive and no local versions[] history exists at $ManifestTarget. Aborting to prevent losing rollback history."
+        }
+        Write-Warning "Using local manifest.json versions[] history because remote Google Drive manifest could not be fetched."
+    }
 
     $VersionsList = @()
     foreach ($VerKey in ($PreviousEntriesByVersion.Keys | Sort-Object {
@@ -332,9 +357,20 @@ function Invoke-FrozenSelfCheck(
 
     # Start-Process -Wait gives us an explicit process handle and guarantees
     # that the build does not start archiving a still-running frozen app.
+    $QuotedArgs = @(
+        foreach ($ArgItem in $Arguments) {
+            $ArgText = [string]$ArgItem
+            if ($ArgText -match '[\s"]') {
+                '"' + ($ArgText -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+            }
+            else {
+                $ArgText
+            }
+        }
+    )
     $Process = Start-Process `
         -FilePath $Executable `
-        -ArgumentList $Arguments `
+        -ArgumentList $QuotedArgs `
         -WorkingDirectory $WorkingDirectory `
         -PassThru `
         -Wait
@@ -664,6 +700,10 @@ Require-File (Join-Path $Root "models\paddle\official_models\PP-OCRv5_mobile_det
 Require-File (Join-Path $Root "models\paddle\official_models\PP-OCRv5_mobile_det_onnx\inference.yml") "OCR detection model config (inference.yml)"
 Require-File (Join-Path $Root "models\paddle\official_models\eslav_PP-OCRv5_mobile_rec_onnx\inference.onnx") "OCR recognition model"
 Require-File (Join-Path $Root "models\paddle\official_models\eslav_PP-OCRv5_mobile_rec_onnx\inference.yml") "OCR recognition model config (inference.yml)"
+$NerOnnxModel = Join-Path $Root "models\ner\rubert_tiny_news\model_int8.onnx"
+if (Test-Path -LiteralPath $NerOnnxModel -PathType Leaf) {
+    Require-File $NerOnnxModel "ONNX NER model"
+}
 
 Write-Host "[1/7] Verifying project..."
 Push-Location $Root

@@ -1108,6 +1108,8 @@ class RegistryPage(QWidget):
             if recipient_filter and recipient_filter not in str(cached.get("to_person", "")):
                 continue
             request_date = int(cached.get("date", 0))
+            if (date_from or date_to) and not request_date:
+                continue
             if request_date:
                 if date_from and request_date < date_from:
                     continue

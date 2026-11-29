@@ -190,12 +190,24 @@ class ShahmatkaPage(QWidget):
             QMessageBox.warning(self, "Ошибка", "Начальное число не может быть больше конечного.")
             return
 
+        total_columns = ((max_num - start_num + 1 + rows - 1) // rows) * 2
+        if total_columns > 16384:
+            QMessageBox.warning(
+                self,
+                "Превышен лимит Excel",
+                f"Таблица требует {total_columns} столбцов (максимум Excel — 16384). "
+                "Увеличьте количество строк в столбце или уменьшите диапазон чисел.",
+            )
+            return
+
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Сохранить файл", "shahmatka.xlsx", "Excel Files (*.xlsx)"
         )
 
         if not file_path:
             return
+        if not file_path.lower().endswith(".xlsx"):
+            file_path = f"{file_path}.xlsx"
 
         if self._generation_worker is not None and self._generation_worker.isRunning():
             return

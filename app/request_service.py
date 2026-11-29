@@ -232,7 +232,12 @@ class RequestService:
     def update_request(self, request: Request, action: str = "update") -> None:
         self._normalize_completion_date(request)
         ocr_text = getattr(request, "_ocr_text", None)
-        parser_diagnostics = compact_parser_diagnostics(getattr(request, "_parser_diagnostics", {}) or {})
+        raw_parser_diagnostics = getattr(request, "_parser_diagnostics", None)
+        parser_diagnostics = (
+            compact_parser_diagnostics(raw_parser_diagnostics)
+            if raw_parser_diagnostics
+            else {}
+        )
         if request.id is None:
             raise ValueError("Нельзя обновить запрос без ID.")
 
@@ -312,6 +317,15 @@ class RequestService:
         request.source_document = final_path
         request.source_sha256 = final_sha256
         request.source_size_bytes = final_size_bytes
+        if final_path != old_path and ocr_text is None:
+            try:
+                if hasattr(self.database, "clear_request_document_metadata"):
+                    self.database.clear_request_document_metadata(request.id)
+            except Exception:
+                logger.exception(
+                    "Не удалось очистить устаревший поисковый/parser-кэш для запроса %s",
+                    request.id,
+                )
         if parser_diagnostics:
             try:
                 self.database.set_parser_metadata(request.id, parser_diagnostics, PARSER_VERSION)

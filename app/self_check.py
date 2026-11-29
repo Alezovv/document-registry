@@ -84,6 +84,28 @@ def _check_imports(imports: Iterable[tuple[str, str]]) -> list[CheckItem]:
     return items
 
 
+_LFS_POINTER_PREFIX = b"version https://git-lfs.github.com/spec/v1"
+_MIN_ONNX_BYTES = 10 * 1024
+
+
+def _validate_model_file(model_file: Path) -> tuple[bool, str]:
+    """Validate existence and (for .onnx weights) non-LFS / minimum byte size."""
+    if not model_file.is_file():
+        return False, str(model_file)
+    if model_file.suffix.lower() == ".onnx":
+        try:
+            size = model_file.stat().st_size
+            with model_file.open("rb") as handle:
+                header = handle.read(len(_LFS_POINTER_PREFIX))
+        except OSError as error:
+            return False, f"{model_file}: {error}"
+        if header.startswith(_LFS_POINTER_PREFIX):
+            return False, f"{model_file}: Git LFS pointer instead of model weights ({size} bytes)"
+        if size <= _MIN_ONNX_BYTES:
+            return False, f"{model_file}: ONNX file too small ({size} <= {_MIN_ONNX_BYTES} bytes)"
+    return True, str(model_file)
+
+
 def perform_self_check(
     paths: AppPaths | None = None,
     *,
@@ -119,11 +141,12 @@ def perform_self_check(
         models_root / "eslav_PP-OCRv5_mobile_rec_onnx" / "inference.yml",
     )
     for model_file in required_models:
+        model_ok, model_details = _validate_model_file(model_file)
         items.append(
             CheckItem(
                 f"model:{model_file.parent.name}:{model_file.name}",
-                model_file.is_file(),
-                str(model_file),
+                model_ok,
+                model_details,
             )
         )
 
@@ -213,6 +236,12 @@ def perform_ner_runtime_self_check(paths: AppPaths | None = None) -> SelfCheckRe
                 f"ML NER model is not installed; heuristic fallback will be used ({model_dir})",
             ))
             return SelfCheckResult(ok=True, items=items)
+
+        for onnx_candidate in sorted(model_dir.glob("*.onnx")):
+            onnx_ok, onnx_details = _validate_model_file(onnx_candidate)
+            if not onnx_ok:
+                items.append(CheckItem("ner:runtime", False, onnx_details))
+                return SelfCheckResult(ok=False, items=items)
 
         engine = OnnxRussianNerEngine(model_dir)
         sample = "Иванов Иван Иванович находится в Москве."

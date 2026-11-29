@@ -8,6 +8,7 @@ from app.resource_profile import (
     ResourceProfile,
     configure_process_environment,
     detect_resource_profile,
+    resolve_direct_onnx_workers,
 )
 
 
@@ -41,10 +42,16 @@ def apply_performance_mode(
         old_engine_key = (
             current_profile.worker_threads,
             current_profile.memory_efficient_ocr,
+            resolve_direct_onnx_workers(
+                current_profile.logical_cpus, current_profile.performance_mode
+            ),
         )
         new_engine_key = (
             new_profile.worker_threads,
             new_profile.memory_efficient_ocr,
+            resolve_direct_onnx_workers(
+                new_profile.logical_cpus, new_profile.performance_mode
+            ),
         )
         if old_engine_key != new_engine_key:
             ocr_module = sys.modules.get("app.ocr")

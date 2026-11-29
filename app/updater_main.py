@@ -236,6 +236,44 @@ def _close_logging(handler: logging.Handler | None) -> None:
         pass
 
 
+_KERNEL32_CACHE = None
+
+
+def _get_kernel32():
+    """Return an isolated kernel32 WinDLL instance with explicit 64-bit safe types."""
+    global _KERNEL32_CACHE
+    if _KERNEL32_CACHE is not None:
+        return _KERNEL32_CACHE
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.Process32FirstW.restype = wintypes.BOOL
+    kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.Process32NextW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.SetFileAttributesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.SetFileAttributesW.restype = wintypes.BOOL
+    _KERNEL32_CACHE = kernel32
+    return kernel32
+
+
 def wait_for_process_exit(pid: int, timeout_seconds: int = 180) -> None:
     if pid <= 0:
         return
@@ -244,9 +282,10 @@ def wait_for_process_exit(pid: int, timeout_seconds: int = 180) -> None:
         synchronize = 0x00100000
         wait_object_0 = 0x00000000
         wait_timeout = 0x00000102
-        kernel32 = ctypes.windll.kernel32
+        invalid_handle = ctypes.c_void_p(-1).value
+        kernel32 = _get_kernel32()
         handle = kernel32.OpenProcess(synchronize, False, int(pid))
-        if not handle:
+        if not handle or handle == invalid_handle:
             return
         try:
             remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
@@ -272,7 +311,7 @@ def _make_writable(path: str | Path) -> None:
     try:
         path_str = str(path)
         if sys.platform == "win32":
-            ctypes.windll.kernel32.SetFileAttributesW(_to_extended_path(path_str), 0x80)  # FILE_ATTRIBUTE_NORMAL
+            _get_kernel32().SetFileAttributesW(_to_extended_path(path_str), 0x80)  # FILE_ATTRIBUTE_NORMAL
         os.chmod(_to_extended_path(path_str), stat.S_IWRITE)
     except Exception:
         pass
@@ -321,27 +360,11 @@ def _terminate_matching_win32_processes(
         return 0
 
     if kernel32 is None:
-        kernel32 = ctypes.windll.kernel32
-        if isinstance(kernel32, ctypes.WinDLL):
-            kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
-            kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-            kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            kernel32.Process32FirstW.restype = ctypes.c_int
-            kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-            kernel32.Process32NextW.restype = ctypes.c_int
-            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-            kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.QueryFullProcessImageNameW.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_uint32,
-                ctypes.c_wchar_p,
-                ctypes.POINTER(ctypes.c_uint32),
-            ]
-            kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
-            kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
-            kernel32.TerminateProcess.restype = ctypes.c_int
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel32.CloseHandle.restype = ctypes.c_int
+        global_k32 = getattr(ctypes.windll, "kernel32", None) if hasattr(ctypes, "windll") else None
+        if global_k32 is not None and not isinstance(global_k32, ctypes.WinDLL):
+            kernel32 = global_k32
+        else:
+            kernel32 = _get_kernel32()
 
     th32cs_snapprocess = 0x00000002
     process_terminate = 0x0001
@@ -530,9 +553,7 @@ def _rollback_program(target: Path, rollback: Path) -> None:
             logger.error("Не удалось прочитать %s при откате: %s", ROLLBACK_MANIFEST_FILE, err)
             raise InstallError(f"Не удалось прочитать {ROLLBACK_MANIFEST_FILE} при откате: {err}") from err
 
-    if not os.path.exists(saved_prog_ext) and not any(v is False for v in existed.values()):
-        if any(v is True for v in existed.values()):
-            raise InstallError("Отсутствует каталог резервных копий программы в .update_rollback.")
+    if not os.path.exists(saved_prog_ext) and not existed:
         return
 
     _terminate_lingering_instances(target)
@@ -560,8 +581,10 @@ def _rollback_program(target: Path, rollback: Path) -> None:
                 logger.error("Не удалось откатить %s: %s", target_item, err)
                 failed_items.append(key)
         elif existed.get(key) is True:
-            logger.error("Отсутствует резервная копия %s для отката в %s", key, saved_item)
-            failed_items.append(key)
+            target_present = os.path.isdir(target_ext) if is_dir else os.path.isfile(target_ext)
+            if not target_present:
+                logger.error("Отсутствует резервная копия %s для отката в %s", key, saved_item)
+                failed_items.append(key)
         elif existed.get(key) is False and os.path.exists(target_ext):
             try:
                 _remove_path(target_item)
@@ -603,7 +626,9 @@ def _recover_interrupted_rollback(target: Path) -> bool:
 
     recovered = False
     all_restored = True
-    full_program_rollback = has_saved_prog and (has_manifest or main_missing or internal_missing)
+    full_program_rollback = (
+        has_saved_prog and (has_manifest or main_missing or internal_missing)
+    ) or (has_manifest and any(v is False for v in existed.values()))
 
     if full_program_rollback:
         logger.warning("Обнаружена прерванная установка: выполняем полный откат из %s", rollback)
@@ -1227,26 +1252,21 @@ def _commit_rollback_manifest(target: Path, rollback: Path) -> None:
 def _activate_program(payload: Path, target: Path, rollback: Path) -> None:
     _terminate_lingering_instances(target)
     _write_rollback_manifest(target, rollback)
-    try:
-        for name in (INTERNAL_DIR, VERSION_FILE):
-            _move_if_exists(target / name, rollback / "program" / name)
-        current_updater = target / UPDATER_DIR / UPDATER_FILE
-        incoming_updater = payload / UPDATER_DIR / UPDATER_FILE
-        _move_if_exists(current_updater, rollback / "program" / UPDATER_DIR / UPDATER_FILE)
+    for name in (INTERNAL_DIR, VERSION_FILE):
+        _move_if_exists(target / name, rollback / "program" / name)
+    current_updater = target / UPDATER_DIR / UPDATER_FILE
+    incoming_updater = payload / UPDATER_DIR / UPDATER_FILE
+    _move_if_exists(current_updater, rollback / "program" / UPDATER_DIR / UPDATER_FILE)
 
-        _move_if_exists(payload / INTERNAL_DIR, target / INTERNAL_DIR)
-        _move_if_exists(payload / VERSION_FILE, target / VERSION_FILE)
-        _move_if_exists(incoming_updater, current_updater)
-        if (payload / REPAIR_CMD_FILE).is_file():
-            _move_if_exists(target / REPAIR_CMD_FILE, rollback / "program" / REPAIR_CMD_FILE)
-            _move_if_exists(payload / REPAIR_CMD_FILE, target / REPAIR_CMD_FILE)
+    _move_if_exists(payload / INTERNAL_DIR, target / INTERNAL_DIR)
+    _move_if_exists(payload / VERSION_FILE, target / VERSION_FILE)
+    _move_if_exists(incoming_updater, current_updater)
+    if (payload / REPAIR_CMD_FILE).is_file():
+        _move_if_exists(target / REPAIR_CMD_FILE, rollback / "program" / REPAIR_CMD_FILE)
+        _move_if_exists(payload / REPAIR_CMD_FILE, target / REPAIR_CMD_FILE)
 
-        _move_if_exists(target / MAIN_EXE, rollback / "program" / MAIN_EXE)
-        _move_if_exists(payload / MAIN_EXE, target / MAIN_EXE)
-    except Exception as error:
-        logger.error("Ошибка при замене файлов программы: %s. Немедленный откат...", error)
-        _rollback_program(target, rollback)
-        raise
+    _move_if_exists(target / MAIN_EXE, rollback / "program" / MAIN_EXE)
+    _move_if_exists(payload / MAIN_EXE, target / MAIN_EXE)
 
 
 def _activate_database(candidate: Path | None, target: Path, rollback: Path) -> bool:
@@ -1433,11 +1453,13 @@ def _install_update_impl(
         )
 
         # Commit phase. From here every changed working file has a temporary
-        # rollback copy until all final checks pass.
+        # rollback copy until all final checks pass. Mark program_swapped
+        # before moving any target files so a mid-swap failure never skips
+        # rollback or deletes .update_rollback/.
         if status:
             status.stage("activate", "Устанавливаем выбранную версию программы...", 72)
-        _activate_program(payload, target, rollback_dir)
         program_swapped = True
+        _activate_program(payload, target, rollback_dir)
 
         database_swapped = _activate_database(migrated_database, target, rollback_dir)
         if status:
@@ -1685,9 +1707,10 @@ def _is_repair_pid_alive(pid: int) -> bool:
     if os.name == "nt":
         synchronize = 0x00100000
         wait_timeout = 0x00000102
-        kernel32 = ctypes.windll.kernel32
+        invalid_handle = ctypes.c_void_p(-1).value
+        kernel32 = _get_kernel32()
         handle = kernel32.OpenProcess(synchronize, False, int(pid))
-        if not handle:
+        if not handle or handle == invalid_handle:
             return False
         try:
             return kernel32.WaitForSingleObject(handle, 0) == wait_timeout

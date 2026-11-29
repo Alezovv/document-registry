@@ -46,14 +46,6 @@ class PdfViewerMixin:
             except Exception:
                 target_pt = QPointF(0, 0)
         nav.jump(page_index, target_pt, nav.currentZoom())
-        if norm_pos is not None:
-            try:
-                vbar = self.pdf_view.verticalScrollBar()
-                if vbar and vbar.maximum() > 0:
-                    target_val = int(vbar.maximum() * float(norm_pos[1]) - vbar.pageStep() * 0.15)
-                    vbar.setValue(max(0, min(vbar.maximum(), target_val)))
-            except Exception:
-                pass
 
     def _parser_regions_for_pdf(self, pdf_path: Path):
         diagnostics = getattr(self, "parser_diagnostics", {}) or {}

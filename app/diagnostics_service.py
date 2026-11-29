@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import platform
 import re
 import shutil
 import sqlite3
+from typing import Callable
 import zipfile
 
 from app import __version__
@@ -30,6 +32,10 @@ class DiagnosticResult:
     path: Path | None
     summary: str
     details: str = ""
+
+
+class IntegrityCheckCancelled(RuntimeError):
+    """Raised when cooperative cancellation stops verify_data_integrity()."""
 
 
 class DiagnosticsService:
@@ -169,15 +175,30 @@ class DiagnosticsService:
         return DiagnosticResult(ok=ok, path=None, summary=summary)
 
     @staticmethod
-    def _sha256_file_readonly(file_path: Path) -> str:
+    def _sha256_file_readonly(
+        file_path: Path,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> str:
         digest = hashlib.sha256()
         with file_path.open("rb") as handle:
             while chunk := handle.read(1024 * 1024):
+                if should_cancel is not None and should_cancel():
+                    raise IntegrityCheckCancelled("Проверка целостности данных отменена.")
                 digest.update(chunk)
         return digest.hexdigest().lower()
 
-    def verify_data_integrity(self) -> DiagnosticResult:
+    def verify_data_integrity(
+        self,
+        *,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> DiagnosticResult:
         """Read-only deep verification of SQLite, linked PDFs (existence, size, SHA-256) and latest backup ZIP."""
+        def _check_cancelled() -> None:
+            if should_cancel is not None and should_cancel():
+                raise IntegrityCheckCancelled("Проверка целостности данных отменена.")
+
+        _check_cancelled()
         # 1. SQLite PRAGMA integrity_check
         try:
             if hasattr(self.database, "integrity_check"):
@@ -203,6 +224,7 @@ class DiagnosticsService:
             missing_pdfs.append(f"Не удалось прочитать список заявок: {error}")
 
         for req in requests_with_docs:
+            _check_cancelled()
             raw_doc = getattr(req, "source_document", "") or ""
             if not raw_doc:
                 continue
@@ -226,13 +248,16 @@ class DiagnosticsService:
             expected_sha = str(getattr(req, "source_sha256", "") or "").strip().lower()
             if expected_sha:
                 try:
-                    actual_sha = self._sha256_file_readonly(resolved)
+                    actual_sha = self._sha256_file_readonly(resolved, should_cancel=should_cancel)
                     if actual_sha != expected_sha:
                         sha_mismatches.append(f"#{req.id}: {resolved.name} (SHA-256 не совпадает)")
+                except IntegrityCheckCancelled:
+                    raise
                 except OSError as error:
                     sha_mismatches.append(f"#{req.id}: {resolved.name} ({error})")
 
         # 3. Latest auto-backup ZIP verification
+        _check_cancelled()
         backup_path: Path | None = None
         auto_zip = self.paths.backups / "auto_registry_backup.zip"
         if auto_zip.is_file():
@@ -260,8 +285,20 @@ class DiagnosticsService:
                 from app.backup_service import BackupService
                 backup_svc = BackupService(self.database, self.document_service)
             if backup_svc is not None:
+                from app.backup_service import BackupCancelled
+
                 try:
-                    info = backup_svc.verify_backup(backup_path)
+                    try:
+                        verify_params = inspect.signature(backup_svc.verify_backup).parameters
+                    except (TypeError, ValueError):
+                        verify_params = {}
+                    if "should_cancel" in verify_params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in verify_params.values()
+                    ):
+                        info = backup_svc.verify_backup(backup_path, should_cancel=should_cancel)
+                    else:
+                        info = backup_svc.verify_backup(backup_path)
                     backup_ok = bool(info.get("ok", True))
                     missing_in_zip = int(info.get("missing_document_count", 0) or 0)
                     backup_status_line = (
@@ -269,6 +306,8 @@ class DiagnosticsService:
                         + (f", без PDF в архиве: {missing_in_zip}" if missing_in_zip else "")
                         + ")"
                     )
+                except BackupCancelled as error:
+                    raise IntegrityCheckCancelled("Проверка целостности данных отменена.") from error
                 except Exception as error:
                     backup_ok = False
                     backup_status_line = f"ОШИБКА ({backup_path.name}: {error})"

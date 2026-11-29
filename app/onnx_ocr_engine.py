@@ -330,6 +330,7 @@ class DirectOnnxOcrEngine:
         self.shrinkage_mode = str(shrinkage_mode or "per_batch").strip().lower()
         self.rec_workers = max(1, min(4, int(rec_workers or 1)))
         self._thread_local_run_options = threading.local()
+        self._predict_lock = threading.RLock()
 
         self.det_config = _load_yaml_config(self.det_model_dir / "inference.yml")
         self.rec_config = _load_yaml_config(self.rec_model_dir / "inference.yml")
@@ -708,14 +709,19 @@ class DirectOnnxOcrEngine:
         else:
             images = [np.asarray(input)]
 
-        return [
-            self._predict_single(
-                img,
-                text_det_thresh=text_det_thresh,
-                text_det_box_thresh=text_det_box_thresh,
-                text_det_unclip_ratio=text_det_unclip_ratio,
-                text_rec_score_thresh=text_rec_score_thresh,
-                should_cancel=should_cancel,
-            )
-            for img in images
-        ]
+        lock = getattr(self, "_predict_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._predict_lock = lock
+        with lock:
+            return [
+                self._predict_single(
+                    img,
+                    text_det_thresh=text_det_thresh,
+                    text_det_box_thresh=text_det_box_thresh,
+                    text_det_unclip_ratio=text_det_unclip_ratio,
+                    text_rec_score_thresh=text_rec_score_thresh,
+                    should_cancel=should_cancel,
+                )
+                for img in images
+            ]

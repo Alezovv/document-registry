@@ -817,6 +817,87 @@ class UpdateController(QObject):
                         fn()
                     except Exception:
                         logger.debug("Не удалось остановить %s.%s()", attr, method, exc_info=True)
+        for timer in getattr(main_window, "_startup_update_timers", ()) or ():
+            try:
+                timer.stop()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _restore_background_subsystems(main_window) -> None:
+        if main_window is None:
+            return
+        if hasattr(main_window, "_restore_background_subsystems"):
+            try:
+                main_window._restore_background_subsystems()
+                return
+            except Exception:
+                logger.debug("Не удалось вызвать _restore_background_subsystems()", exc_info=True)
+        watch_ctrl = getattr(main_window, "watch_folder_controller", None)
+        if watch_ctrl is not None:
+            try:
+                watch_ctrl._stopped = False
+                if hasattr(watch_ctrl, "refresh_now"):
+                    watch_ctrl.refresh_now()
+            except Exception:
+                pass
+        health_monitor = getattr(main_window, "data_health_monitor", None)
+        if health_monitor is not None:
+            try:
+                health_monitor._stopped = False
+                monitor_timer = getattr(health_monitor, "timer", None)
+                if monitor_timer is not None:
+                    monitor_timer.start()
+            except Exception:
+                pass
+        search_ctrl = getattr(main_window, "search_index_controller", None)
+        if search_ctrl is not None and hasattr(search_ctrl, "_stopped"):
+            try:
+                search_ctrl._stopped = False
+            except Exception:
+                pass
+        update_timer = getattr(main_window, "_update_timer", None)
+        if update_timer is not None:
+            try:
+                update_timer.start()
+            except Exception:
+                pass
+        auto_backup_timer = getattr(main_window, "_auto_backup_timer", None)
+        if auto_backup_timer is not None:
+            try:
+                auto_backup_timer.setSingleShot(True)
+                auto_backup_timer.start(120_000)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _close_open_dialogs(main_window) -> None:
+        if main_window is not None and hasattr(main_window, "get_active_dialogs"):
+            try:
+                for dialog in list(main_window.get_active_dialogs()):
+                    try:
+                        if hasattr(dialog, "force_close"):
+                            dialog.force_close()
+                        else:
+                            dialog.reject()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        app = QApplication.instance()
+        if app is None:
+            return
+        for widget in app.topLevelWidgets():
+            if widget is main_window or not isinstance(widget, QDialog):
+                continue
+            try:
+                if widget.isVisible():
+                    if hasattr(widget, "force_close"):
+                        widget.force_close()
+                    else:
+                        widget.reject()
+            except Exception:
+                pass
 
     def _continue_install_with_backup(
         self,
@@ -849,6 +930,10 @@ class UpdateController(QObject):
         try:
             if main_window is not None and hasattr(main_window, "setEnabled"):
                 main_window.setEnabled(False)
+            # Stop periodic timers and background workers *before* launching the
+            # updater so wait_for_updater_window() pumping Qt events cannot start
+            # new threads or open SQLite connections during hand-off.
+            self._shutdown_background_subsystems(main_window)
             process = self.service.launch_updater(
                 package,
                 info,
@@ -866,6 +951,7 @@ class UpdateController(QObject):
             )
         except Exception as error:
             self._set_install_busy(False)
+            self._restore_background_subsystems(main_window)
             logger.exception("Не удалось запустить установку версии")
             extra_saved = (
                 f"\n\nКопия текущей базы данных сохранена:\n{saved_backup.db_backup_path}"
@@ -878,16 +964,21 @@ class UpdateController(QObject):
                 str(error) + extra_saved + (f"\n\nДополнительный ZIP не создан: {backup_warning}" if backup_warning else ""),
             )
             return
-        self._shutdown_background_subsystems(main_window)
         if backup_warning:
             logger.warning("Перед откатом не создан дополнительный ZIP: %s", backup_warning)
         # Signal closeEvent() that the updater is already running and owns the
-        # installation directory. The _closing_for_update flag bypasses the
-        # install_in_progress guard so the main window accepts the quit()
-        # unconditionally, allowing the updater process to proceed.
+        # installation directory. Close open child dialogs, go through
+        # main_window.close() (so closeEvent() cleans up workers cleanly with
+        # _closing_for_update=True), and also call quit() to guarantee loop exit.
+        self._close_progress_dialog()
+        self._close_open_dialogs(main_window)
         if main_window is not None:
             main_window._closing_for_update = True
-        QApplication.instance().quit()
+            if hasattr(main_window, "close"):
+                main_window.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _on_prepare_failed(self, message: str, temporary: bool) -> None:
         self._close_progress_dialog()
@@ -932,9 +1023,21 @@ class UpdateController(QObject):
     def stop(self) -> None:
         """Safely interrupt and wait for any background updater threads."""
         self._stopped = True
-        for t in (self._check_thread, self._rollback_check_thread, self._prepare_thread):
+        for t in (
+            self._check_thread,
+            self._rollback_check_thread,
+            self._prepare_thread,
+            self._rollback_backup_thread,
+        ):
             if t is not None and t.isRunning():
                 t.requestInterruption()
                 t.wait(1500)
         self._close_progress_dialog()
+        if self._rollback_backup_dialog is not None:
+            try:
+                self._rollback_backup_dialog.close()
+                self._rollback_backup_dialog.deleteLater()
+            except RuntimeError:
+                pass
+            self._rollback_backup_dialog = None
 

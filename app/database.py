@@ -98,8 +98,10 @@ class Database:
         self.documents_dir.mkdir(parents=True, exist_ok=True)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        self.create_tables()
+        # Check schema version and take pre-migration snapshot BEFORE any
+        # CREATE TABLE / ALTER TABLE / UPDATE in create_tables().
         self._upgrade_schema()
+        self.create_tables()
         self._configure_database()
 
     @contextmanager
@@ -692,10 +694,10 @@ class Database:
             params.append(status)
 
         if date_from_iso:
-            where.append(f"{recv_expr} >= ?")
+            where.append(f"{recv_expr} != '' AND {recv_expr} >= ?")
             params.append(date_from_iso)
         if date_to_iso:
-            where.append(f"{recv_expr} <= ?")
+            where.append(f"{recv_expr} != '' AND {recv_expr} <= ?")
             params.append(date_to_iso)
 
         if deadline == "Сегодня":
@@ -1786,6 +1788,13 @@ class Database:
                 """,
                 (int(request_id), text),
             )
+
+    def clear_request_document_metadata(self, request_id: int) -> None:
+        """Remove stale OCR search content and parser diagnostics for a request."""
+        rid = int(request_id)
+        with self._get_connection() as conn:
+            conn.execute("DELETE FROM request_search_content WHERE request_id = ?", (rid,))
+            conn.execute("DELETE FROM request_parser_metadata WHERE request_id = ?", (rid,))
 
     def get_request_ocr_text(self, request_id: int) -> str:
         with self._get_connection() as conn:

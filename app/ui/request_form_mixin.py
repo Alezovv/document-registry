@@ -40,7 +40,16 @@ class RequestFormMixin:
         if hasattr(self, "_apply_subject_line_height"):
             self._apply_subject_line_height(apply_all=True)
 
+        target_status = (
+            (self.request.status or "").strip().replace("ё", "е").replace("Ё", "Е")
+        )
         index = self.status.findText(self.request.status)
+        if index < 0 and target_status:
+            for idx in range(self.status.count()):
+                item_norm = self.status.itemText(idx).replace("ё", "е").replace("Ё", "Е")
+                if item_norm == target_status:
+                    index = idx
+                    break
         if index >= 0:
             self.status.setCurrentIndex(index)
         self.completed_date.setEnabled(self.status.currentText() == "Исполнен")
@@ -134,8 +143,15 @@ class RequestFormMixin:
             field.setStyleSheet("")
             self._set_field_warning_badge_visible(field, False)
 
+    def _commit_date_editors(self) -> None:
+        for widget in (self.received_date, self.due_date, self.completed_date):
+            commit = getattr(widget, "_commit_text", None)
+            if callable(commit):
+                commit()
+
     def validate_current_data(self) -> bool:
         """Validate form values without closing the dialog."""
+        self._commit_date_editors()
         if (
             self.due_date.date() != self.due_date.minimumDate()
             and self.due_date.date() < self.received_date.date()
@@ -208,8 +224,18 @@ class RequestFormMixin:
 
         try:
             source = Path(path)
-            if not source.exists() or not source.is_file():
-                raise FileNotFoundError(source)
+            if (
+                not source.exists()
+                or source.is_symlink()
+                or not source.is_file()
+                or source.suffix.lower() != ".pdf"
+            ):
+                QMessageBox.warning(
+                    self,
+                    "Некорректный файл",
+                    "Выберите обычный файл с расширением .pdf (символические ссылки не поддерживаются).",
+                )
+                return
 
             is_initial_import = (
                 hasattr(self, "_is_existing_saved_request")
@@ -329,6 +355,7 @@ class RequestFormMixin:
         self.toggle_pdf_viewer(True, pdf_path)
 
     def get_request(self):
+        self._commit_date_editors()
         document = ""
         if not self.detach_pdf_requested:
             document = self.selected_pdf or (

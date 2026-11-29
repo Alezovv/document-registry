@@ -18,6 +18,8 @@ class _OcrDiagnosticThread(QThread):
     def run(self) -> None:
         task_started = False
         try:
+            if self.isInterruptionRequested():
+                return
             if resource_profile_from_environment().economy_memory_policy:
                 task_started = COORDINATOR.try_start("ocr_diagnostics")
                 if not task_started:
@@ -26,13 +28,19 @@ class _OcrDiagnosticThread(QThread):
                         "Не удалось запустить проверку OCR: выполняется другая тяжёлая операция (OCR/backup).",
                     )
                     return
+            if self.isInterruptionRequested():
+                return
             result = perform_ocr_runtime_self_check()
+            if self.isInterruptionRequested():
+                return
             details = "\n".join(
                 ("OK: " if item.ok else "ERROR: ") + item.details
                 for item in result.items
             )
             self.completed.emit(result.ok, details)
         except Exception as error:
+            if self.isInterruptionRequested():
+                return
             logger.exception("OCR diagnostic failed")
             self.completed.emit(False, str(error) or "Не удалось проверить OCR.")
         finally:
@@ -48,9 +56,33 @@ class OcrDiagnosticsController(QObject):
         self.toast = toast
         self._thread: _OcrDiagnosticThread | None = None
 
+    def _is_ocr_active_on_parent(self) -> bool:
+        parent = self.parent()
+        if parent is None:
+            return False
+        import_ctrl = getattr(parent, "import_controller", None)
+        if import_ctrl is not None:
+            for method in ("is_ocr_busy", "is_import_active"):
+                fn = getattr(import_ctrl, method, None)
+                if callable(fn) and fn():
+                    return True
+        watch_ctrl = getattr(parent, "watch_folder_controller", None)
+        if watch_ctrl is not None:
+            fn = getattr(watch_ctrl, "is_prefetch_active", None)
+            if callable(fn) and fn():
+                return True
+        return False
+
     def run(self) -> None:
         if self._thread is not None and self._thread.isRunning():
             self.toast("OCR", "Проверка OCR уже выполняется.", "info")
+            return
+        if self._is_ocr_active_on_parent():
+            self.toast(
+                "OCR",
+                "Дождитесь завершения текущего распознавания.",
+                "info",
+            )
             return
         if resource_profile_from_environment().economy_memory_policy and COORDINATOR.is_busy():
             self.toast(

@@ -167,7 +167,14 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
 
     def show_page(self, page: str):
         if getattr(self, "current_page", None) == "notes" and page != "notes":
-            self._flush_notes_if_loaded()
+            if not self._flush_notes_if_loaded():
+                QMessageBox.warning(
+                    self,
+                    "Заметки не сохранены",
+                    "Не удалось сохранить изменения в заметках. Проверьте доступ к базе данных перед переключением вкладки.",
+                )
+                self.sidebar.set_active("notes")
+                return
         self.current_page = page
         self.sidebar.set_active(page)
         self._persist_last_page(page)
