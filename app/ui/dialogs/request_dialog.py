@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QPoint, QRect, QSignalBlocker, QSize, Qt
-from PySide6.QtGui import QTextBlockFormat, QTextCursor
+from PySide6.QtCore import QDate, QPoint, QRect, QSignalBlocker, QSize, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QTextBlockFormat, QTextCursor
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtPdfWidgets import QPdfView
 from PySide6.QtWidgets import (
@@ -122,6 +122,8 @@ class FlowLayout(QLayout):
 class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
     DELETE_RESULT = 2
     SWITCH_REQUEST_RESULT = 3
+    WATCH_IGNORE_RESULT = 4
+    WATCH_SKIP_RESULT = 5
 
     def __init__(
         self,
@@ -136,6 +138,11 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         batch_index: int | None = None,
         batch_total: int | None = None,
         has_more_in_queue: bool = False,
+        watch_queue_mode: bool = False,
+        watch_file_name: str = "",
+        watch_pos: int | None = None,
+        watch_total: int | None = None,
+        watch_source_path: str | Path | None = None,
     ):
         super().__init__(parent)
         self.setWindowFlags(
@@ -159,10 +166,32 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         self.batch_index = int(batch_index) if batch_index is not None else None
         self.batch_total = int(batch_total) if batch_total is not None else None
         self.has_more_in_queue = bool(has_more_in_queue)
+        self.watch_queue_mode = bool(watch_queue_mode)
+        self.watch_file_name = str(watch_file_name or "").strip()
+        self.watch_pos = int(watch_pos) if watch_pos is not None else None
+        self.watch_total = int(watch_total) if watch_total is not None else None
+        self.watch_source_path = Path(watch_source_path) if watch_source_path else None
+        req_id = getattr(request, "id", None)
+        raw_pending_ids = getattr(request, "_pending_case_ids", None) if (request is not None and req_id is None) else None
+        pending_case_ids: set[int] = set()
+        for cid in raw_pending_ids or ():
+            try:
+                pending_case_ids.add(int(cid))
+            except (TypeError, ValueError):
+                continue
+
         self.stop_queue_requested: bool = False
-        self._pending_case_ids: set[int] = set()
-        self._pending_new_case_title = ""
-        self._pending_new_case_note = ""
+        self._pending_case_ids: set[int] = pending_case_ids
+        self._pending_new_case_title = (
+            str(getattr(request, "_pending_new_case_title", "") or "")
+            if (request is not None and req_id is None)
+            else ""
+        )
+        self._pending_new_case_note = (
+            str(getattr(request, "_pending_new_case_note", "") or "")
+            if (request is not None and req_id is None)
+            else ""
+        )
         self.switch_target_request_id: int | None = None
         self.switch_save_current = False
         from app.app_paths import get_app_paths
@@ -177,13 +206,17 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         self.pdf_document = QPdfDocument(self)
         self.current_pdf_path = None
 
-        req_id = getattr(request, "id", None)
         base_title = (
             "Новый запрос"
             if request is None or req_id is None
             else f"Редактирование запроса #{req_id}"
         )
-        if self.batch_total is not None and self.batch_total > 1:
+        if self.watch_queue_mode and self.watch_total and self.watch_total >= 1:
+            wpos = max(1, min(self.watch_total, int(self.watch_pos or 1)))
+            self.setWindowTitle(f"Новый запрос — Из папки ({wpos} из {self.watch_total})")
+        elif self.watch_queue_mode:
+            self.setWindowTitle("Новый запрос — Из папки")
+        elif self.batch_total is not None and self.batch_total > 1:
             pos = max(1, min(self.batch_total, int(self.batch_index or 1)))
             self.setWindowTitle(f"{base_title} — Документ {pos} из {self.batch_total}")
         else:
@@ -1088,6 +1121,44 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         header_layout.setContentsMargins(30, 20, 30, 16)
         header_layout.setSpacing(4)
 
+        self.watch_banner = None
+        self.watch_banner_label = None
+        self.btn_watch_open_pdf = None
+        if self.watch_queue_mode:
+            wpos = max(1, int(self.watch_pos or 1))
+            wtot = max(wpos, int(self.watch_total or 1))
+            raw_name = self.watch_file_name or (
+                self.watch_source_path.name if self.watch_source_path else "документ.pdf"
+            )
+            short_name = raw_name if len(raw_name) <= 44 else (raw_name[:41] + "…")
+            watch_bar = QFrame(header_widget)
+            watch_bar.setObjectName("watchBanner")
+            watch_bar.setStyleSheet(
+                "QFrame#watchBanner { background:#EFF6FF; border:1px solid #BFDBFE; "
+                "border-radius:8px; }"
+            )
+            wb_layout = QHBoxLayout(watch_bar)
+            wb_layout.setContentsMargins(10, 6, 10, 6)
+            wb_layout.setSpacing(8)
+            wb_lbl = QLabel(f"Из папки: {wpos} из {wtot} — {short_name}", watch_bar)
+            wb_lbl.setStyleSheet("color:#1E40AF; font-size:12px; font-weight:700; border:none; background:transparent;")
+            wb_lbl.setToolTip(str(self.watch_source_path or raw_name))
+            wb_btn = QPushButton("Открыть PDF", watch_bar)
+            wb_btn.setFixedHeight(26)
+            wb_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            wb_btn.setStyleSheet(
+                "QPushButton { background:#FFFFFF; color:#1D4ED8; border:1px solid #93C5FD; "
+                "border-radius:6px; padding:0 10px; font-size:11px; font-weight:700; } "
+                "QPushButton:hover { background:#DBEAFE; }"
+            )
+            wb_btn.clicked.connect(self._open_watch_source_pdf)
+            wb_layout.addWidget(wb_lbl, 1)
+            wb_layout.addWidget(wb_btn)
+            header_layout.addWidget(watch_bar)
+            self.watch_banner = watch_bar
+            self.watch_banner_label = wb_lbl
+            self.btn_watch_open_pdf = wb_btn
+
         # Строка заголовка с бейджем ID
         title_row = QHBoxLayout()
         title_row.setSpacing(10)
@@ -1572,46 +1643,91 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
 
         self.btn_delete = None
         self.btn_stop_queue = None
+        self.btn_watch_ignore = None
+        self.btn_watch_skip = None
 
-        if is_saved_db_record:
-            btn_del = QPushButton("Удалить запрос", footer_widget)
-            btn_del.setObjectName("btnDanger")
-            btn_del.setFixedHeight(40)
-            btn_del.clicked.connect(self.delete_request)
-            self.btn_delete = btn_del
-            footer_layout.addWidget(btn_del)
-        elif self.has_more_in_queue:
-            btn_stop = QPushButton("Остановить очередь", footer_widget)
-            btn_stop.setObjectName("btnStopQueue")
-            btn_stop.setFixedHeight(40)
-            btn_stop.setStyleSheet(
-                "QPushButton#btnStopQueue { background-color: #FFF7ED; color: #C2410C; "
-                "border: 1px solid #FDBA74; border-radius: 9px; padding: 0 14px; font-weight: 650; } "
-                "QPushButton#btnStopQueue:hover { background-color: #FFEDD5; border-color: #FB923C; }"
+        if self.watch_queue_mode:
+            btn_ignore = QPushButton("Не обрабатывать", footer_widget)
+            btn_ignore.setObjectName("btnWatchIgnore")
+            btn_ignore.setFixedHeight(40)
+            btn_ignore.setStyleSheet(
+                "QPushButton#btnWatchIgnore { background-color: #FEF2F2; color: #B42318; "
+                "border: 1px solid #FECACA; border-radius: 9px; padding: 0 14px; font-weight: 650; } "
+                "QPushButton#btnWatchIgnore:hover { background-color: #FEE2E2; border-color: #FCA5A5; }"
             )
-            btn_stop.clicked.connect(self.stop_queue)
-            self.btn_stop_queue = btn_stop
-            footer_layout.addWidget(btn_stop)
+            btn_ignore.clicked.connect(self.watch_ignore_document)
+            self.btn_watch_ignore = btn_ignore
+            footer_layout.addWidget(btn_ignore)
 
-        footer_layout.addStretch()
+            if self.watch_total is not None and self.watch_total > 1:
+                btn_skip = QPushButton("Пропустить пока", footer_widget)
+                btn_skip.setObjectName("btnWatchSkip")
+                btn_skip.setFixedHeight(40)
+                btn_skip.clicked.connect(self.watch_skip_document)
+                self.btn_watch_skip = btn_skip
+                footer_layout.addWidget(btn_skip)
 
-        cancel_label = "Отмена" if is_saved_db_record else (
-            "Пропустить" if is_queue_mode else "Отменить"
-        )
-        btn_cancel = QPushButton(cancel_label, footer_widget)
-        btn_cancel.setObjectName("btnSecondary")
-        btn_cancel.setFixedHeight(40)
-        btn_cancel.clicked.connect(self.reject)
-        self.btn_cancel = btn_cancel
+            footer_layout.addStretch()
 
-        btn_save = QPushButton("Сохранить", footer_widget)
-        btn_save.setObjectName("btnPrimary")
-        btn_save.setFixedHeight(40)
-        btn_save.clicked.connect(self.validate_and_accept)
-        self.btn_save = btn_save
+            btn_cancel = QPushButton("Закрыть", footer_widget)
+            btn_cancel.setObjectName("btnSecondary")
+            btn_cancel.setFixedHeight(40)
+            btn_cancel.clicked.connect(self.watch_close_pipeline)
+            self.btn_cancel = btn_cancel
 
-        footer_layout.addWidget(btn_cancel)
-        footer_layout.addWidget(btn_save)
+            save_text = (
+                "Сохранить и далее"
+                if (self.watch_total is not None and self.watch_total > 1 and self.has_more_in_queue)
+                else "Сохранить"
+            )
+            btn_save = QPushButton(save_text, footer_widget)
+            btn_save.setObjectName("btnPrimary")
+            btn_save.setFixedHeight(40)
+            btn_save.clicked.connect(self.validate_and_accept)
+            self.btn_save = btn_save
+
+            footer_layout.addWidget(btn_cancel)
+            footer_layout.addWidget(btn_save)
+        else:
+            if is_saved_db_record:
+                btn_del = QPushButton("Удалить запрос", footer_widget)
+                btn_del.setObjectName("btnDanger")
+                btn_del.setFixedHeight(40)
+                btn_del.clicked.connect(self.delete_request)
+                self.btn_delete = btn_del
+                footer_layout.addWidget(btn_del)
+            elif self.has_more_in_queue:
+                btn_stop = QPushButton("Остановить очередь", footer_widget)
+                btn_stop.setObjectName("btnStopQueue")
+                btn_stop.setFixedHeight(40)
+                btn_stop.setStyleSheet(
+                    "QPushButton#btnStopQueue { background-color: #FFF7ED; color: #C2410C; "
+                    "border: 1px solid #FDBA74; border-radius: 9px; padding: 0 14px; font-weight: 650; } "
+                    "QPushButton#btnStopQueue:hover { background-color: #FFEDD5; border-color: #FB923C; }"
+                )
+                btn_stop.clicked.connect(self.stop_queue)
+                self.btn_stop_queue = btn_stop
+                footer_layout.addWidget(btn_stop)
+
+            footer_layout.addStretch()
+
+            cancel_label = "Отмена" if is_saved_db_record else (
+                "Пропустить" if is_queue_mode else "Отменить"
+            )
+            btn_cancel = QPushButton(cancel_label, footer_widget)
+            btn_cancel.setObjectName("btnSecondary")
+            btn_cancel.setFixedHeight(40)
+            btn_cancel.clicked.connect(self.reject)
+            self.btn_cancel = btn_cancel
+
+            btn_save = QPushButton("Сохранить", footer_widget)
+            btn_save.setObjectName("btnPrimary")
+            btn_save.setFixedHeight(40)
+            btn_save.clicked.connect(self.validate_and_accept)
+            self.btn_save = btn_save
+
+            footer_layout.addWidget(btn_cancel)
+            footer_layout.addWidget(btn_save)
 
         main_layout.addWidget(footer_widget)
         self.content_splitter.addWidget(self.left_widget)
@@ -1828,6 +1944,42 @@ class RequestDialog(RequestFormMixin, PdfViewerMixin, QDialog):
         # Активируем отслеживание изменений для нового запроса
         if self.request is None:
             self._loaded = True
+
+    def _open_watch_source_pdf(self) -> None:
+        target = self.watch_source_path or (Path(self.current_pdf_path) if self.current_pdf_path else None)
+        if target is None:
+            return
+        try:
+            if (
+                not target.exists()
+                or target.is_symlink()
+                or not target.is_file()
+                or target.suffix.lower() != ".pdf"
+            ):
+                return
+            if self.watch_source_path is not None:
+                resolved_target = target.resolve(strict=False)
+                resolved_parent = self.watch_source_path.parent.resolve(strict=False)
+                if not resolved_target.is_relative_to(resolved_parent):
+                    return
+        except OSError:
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+
+    def watch_ignore_document(self) -> None:
+        self._force_closing = True
+        self._is_dirty = False
+        self.done(self.WATCH_IGNORE_RESULT)
+
+    def watch_skip_document(self) -> None:
+        self._force_closing = True
+        self._is_dirty = False
+        self.done(self.WATCH_SKIP_RESULT)
+
+    def watch_close_pipeline(self) -> None:
+        self._force_closing = True
+        self._is_dirty = False
+        self.reject()
 
     def force_close(self) -> None:
         """Force immediate dialog closure during application shutdown."""

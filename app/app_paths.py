@@ -1,14 +1,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import os
 from pathlib import Path
 import sys
 import tempfile
 
+logger = logging.getLogger(__name__)
+
 APP_FOLDER_NAME = "DocumentRegistry"
 ENV_HOME = "DOCUMENT_REGISTRY_HOME"
 PORTABLE_MARKER = "portable.flag"
+REQUIRED_MODEL_FILES: tuple[tuple[str, ...], ...] = (
+    ("paddle", "official_models", "PP-OCRv5_mobile_det_onnx", "inference.onnx"),
+    ("paddle", "official_models", "PP-OCRv5_mobile_det_onnx", "inference.yml"),
+    ("paddle", "official_models", "eslav_PP-OCRv5_mobile_rec_onnx", "inference.onnx"),
+    ("paddle", "official_models", "eslav_PP-OCRv5_mobile_rec_onnx", "inference.yml"),
+)
 
 
 def _source_root() -> Path:
@@ -108,6 +117,15 @@ class AppPaths:
         return self.assets / "app_icon.ico"
 
 
+def _has_complete_models(models_dir: Path) -> bool:
+    if not models_dir.is_dir():
+        return False
+    for parts in REQUIRED_MODEL_FILES:
+        if not models_dir.joinpath(*parts).is_file():
+            return False
+    return True
+
+
 def _models_dir(exe_dir: Path, resources: Path, runtime: Path) -> Path:
     """Resolve OCR model files without depending on the installation location."""
     candidates = (
@@ -116,8 +134,13 @@ def _models_dir(exe_dir: Path, resources: Path, runtime: Path) -> Path:
         resources / "models",     # bundled PyInstaller one-file resources
     )
     for candidate in candidates:
-        if candidate.exists():
+        if _has_complete_models(candidate):
             return candidate.resolve(strict=False)
+    checked = ", ".join(str(c.resolve(strict=False)) for c in candidates)
+    logger.warning(
+        "Ни в одном каталоге не найден полный комплект OCR-моделей (проверены: %s)",
+        checked,
+    )
     # Prefer bundled location for the error message on a clean frozen build.
     return (resources / "models").resolve(strict=False)
 

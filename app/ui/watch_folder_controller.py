@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from pathlib import Path
 import time
 
@@ -18,6 +19,7 @@ from app.memory_metrics import process_memory_info, system_memory_status
 from app.parser_cache import ParserCache
 from app.resource_profile import resource_profile_from_environment
 from app.settings_service import SettingsService
+from app.ui.watch_folder_pipeline_mixin import WatchFolderPipelineMixin
 from app.watch_folder_service import WatchFolderService, WatchPdfEntry
 
 logger = logging.getLogger(__name__)
@@ -75,7 +77,7 @@ class _WatchFolderScanWorker(QThread):
         self.scan_ready.emit(self.generation, pending, self.configured, self.settings, pending_stats)
 
 
-class WatchFolderController(QObject):
+class WatchFolderController(WatchFolderPipelineMixin, QObject):
     """Coordinates watch-folder scanning, debounced filesystem notifications, and ignored hashes."""
 
     pending_changed = Signal(int, bool)
@@ -84,6 +86,7 @@ class WatchFolderController(QObject):
     toast_requested = Signal(str, str, str)
     prefetch_started = Signal(str)
     prefetch_finished = Signal(str, bool)
+    state_changed = Signal(object)
 
     def __init__(
         self,
@@ -94,11 +97,21 @@ class WatchFolderController(QObject):
         cache_dir: str | Path | None = None,
         prefetch_stabilize_ms: int = PREFETCH_STABILIZE_MS,
         parent=None,
+        *,
+        pipeline_mode: bool = False,
+        documents_dir_getter=None,
+        state_file: Path | None = None,
+        docs_cache_file: Path | None = None,
+        ocr_runner=None,
+        parse_runner=None,
     ):
         super().__init__(parent)
         self.settings_service = settings_service
         self.database = database
         self.service = watch_service or WatchFolderService()
+        self.pipeline_mode = bool(pipeline_mode)
+        self._ocr_runner = ocr_runner
+        self._parse_runner = parse_runner
         self._pending_paths: list[Path] = []
         self._pending_stats: dict[str, tuple[int, int]] = {}
         self._watched_dir: str = ""
@@ -127,11 +140,25 @@ class WatchFolderController(QObject):
         self._debounce_timer = QTimer(self)
         self._debounce_timer.setSingleShot(True)
         self._debounce_timer.setInterval(max(100, int(debounce_ms)))
-        self._debounce_timer.timeout.connect(self.refresh_now)
+        self._debounce_timer.timeout.connect(self._on_debounce_timeout)
 
         self._stabilize_timer = QTimer(self)
         self._stabilize_timer.setSingleShot(True)
         self._stabilize_timer.timeout.connect(self.refresh_now)
+
+        if self.pipeline_mode:
+            self._init_pipeline(
+                documents_dir_getter=documents_dir_getter,
+                state_file=state_file,
+                docs_cache_file=docs_cache_file,
+            )
+
+    def _on_debounce_timeout(self) -> None:
+        if self.pipeline_mode:
+            self._sync_watcher(self.settings_service.load().watch_folder_path)
+            self._on_pipeline_poll_tick()
+            return
+        self.refresh_now()
 
     def _on_directory_changed(self, _path: str):
         self.schedule_refresh()
@@ -173,6 +200,24 @@ class WatchFolderController(QObject):
         self._sync_watcher(settings.watch_folder_path)
         self._last_refresh_monotonic = time.monotonic()
         self.settings_updated.emit(settings)
+
+        if self.pipeline_mode:
+            if self._stopped:
+                return []
+            if not configured:
+                self._start_pipeline_for_folder("", interactive=False)
+                return []
+            target_key = os.path.normcase(os.path.abspath(str(settings.watch_folder_path)))
+            store_dir = str(self.state_store.watch_dir or "").strip()
+            store_key = os.path.normcase(os.path.abspath(store_dir)) if store_dir else ""
+            if not self.state_store.baseline_completed or store_key != target_key:
+                self._start_pipeline_for_folder(settings.watch_folder_path, interactive=False)
+                return []
+            self._configure_poll_timer()
+            self._start_pipeline_scan(require_two_ticks=False)
+            self._emit_pipeline_ui_refresh()
+            return []
+
         self.ignored_count_changed.emit(len(settings.watch_folder_ignored_hashes))
 
         if not configured or self._stopped:
@@ -326,6 +371,19 @@ class WatchFolderController(QObject):
         return False
 
     def is_scan_active(self) -> bool:
+        if self.pipeline_mode:
+            for worker in [
+                getattr(self, "_baseline_worker", None),
+                getattr(self, "_pipeline_scan_worker", None),
+                *(getattr(self, "_stale_watch_workers", ()) or ()),
+            ]:
+                if worker is None:
+                    continue
+                try:
+                    if worker.isRunning():
+                        return True
+                except RuntimeError:
+                    continue
         if not self._stopped and (self._rescan_pending or self._scan_worker is not None):
             return True
         return self._has_running_scan_worker()
@@ -430,6 +488,14 @@ class WatchFolderController(QObject):
         return stabilized
 
     def is_prefetch_active(self) -> bool:
+        if self.pipeline_mode:
+            ocr_w = getattr(self, "_ocr_worker", None)
+            if ocr_w is not None:
+                try:
+                    if ocr_w.isRunning():
+                        return True
+                except RuntimeError:
+                    pass
         worker = self._prefetch_worker
         if worker is None:
             return False
@@ -585,6 +651,16 @@ class WatchFolderController(QObject):
         self.cancel_prefetch(wait_ms=0)
 
     def cancel_prefetch(self, *, wait_ms: int = 0) -> None:
+        if self.pipeline_mode:
+            ocr_w = getattr(self, "_ocr_worker", None)
+            if ocr_w is not None:
+                try:
+                    if ocr_w.isRunning():
+                        ocr_w.requestInterruption()
+                        if wait_ms > 0:
+                            ocr_w.wait(int(wait_ms))
+                except RuntimeError:
+                    self._ocr_worker = None
         worker = self._prefetch_worker
         if worker is None:
             return
@@ -601,16 +677,35 @@ class WatchFolderController(QObject):
     def pending_paths(self) -> list[Path]:
         return list(self._pending_paths)
 
-    def set_watch_folder(self, folder_path: str | Path) -> list[Path]:
+    def set_watch_folder(
+        self,
+        folder_path: str | Path,
+        *,
+        interactive: bool = False,
+        auto_baseline_mode: str = "baseline_only",
+    ) -> list[Path]:
         settings = self.settings_service.load()
-        settings.watch_folder_path = str(folder_path or "").strip()
+        cleaned = str(folder_path or "").strip()
+        settings.watch_folder_path = cleaned
         self.settings_service.save(settings)
         self.service.clear_cache()
+        if self.pipeline_mode:
+            self._sync_watcher(cleaned)
+            self._start_pipeline_for_folder(
+                cleaned,
+                interactive=interactive,
+                auto_baseline_mode=auto_baseline_mode,
+            )
+            return []
         return self.refresh_now()
 
     def ignore_sha256(self, sha256: str) -> None:
         digest = str(sha256 or "").strip().lower()
         if not digest:
+            return
+        if self.pipeline_mode:
+            self.state_store.mark_ignored(sha256=digest)
+            self._emit_pipeline_ui_refresh()
             return
         settings = self.settings_service.load()
         if digest not in settings.watch_folder_ignored_hashes:
@@ -630,19 +725,40 @@ class WatchFolderController(QObject):
         if settings.watch_folder_ignored_hashes:
             settings.watch_folder_ignored_hashes = []
             self.settings_service.save(settings)
+        if self.pipeline_mode:
+            self.state_store.reset_ignored()
+            self._emit_pipeline_ui_refresh()
+            self._maybe_start_quiet_ocr()
+            return []
         return self.refresh_now()
 
     def bind_window(self, window, import_controller, request_controller=None) -> None:
         self._bound_window = window
         self._import_controller = import_controller
+        if self.pipeline_mode:
+            self._request_controller = request_controller
         if self._cache_dir is None:
             paths = getattr(window, "paths", None)
             data_dir = getattr(paths, "data", None)
             if data_dir is not None:
                 self._cache_dir = Path(data_dir) / "parser_cache"
+                if self.pipeline_mode and not self.state_store.state_file.exists():
+                    self.state_store = self.state_store.__class__(Path(data_dir) / "watch_folder_state.json")
+                    self.state_store.load()
+                    self.docs_hash_cache = self.docs_hash_cache.__class__(Path(data_dir) / "documents_hash_cache.json")
         window.installEventFilter(self)
         import_controller.finished.connect(self.refresh_now)
         import_controller.watch_folder_file_skipped.connect(self.ignore_sha256)
+        if self.pipeline_mode and hasattr(import_controller, "watch_folder_file_imported"):
+            import_controller.watch_folder_file_imported.connect(self.on_watch_file_imported)
+        if self.pipeline_mode and hasattr(import_controller, "watch_folder_draft_ignored"):
+            import_controller.watch_folder_draft_ignored.connect(self.on_watch_draft_ignored)
+        if self.pipeline_mode and hasattr(import_controller, "watch_folder_draft_skipped_once"):
+            import_controller.watch_folder_draft_skipped_once.connect(self.on_watch_draft_skipped_once)
+        if self.pipeline_mode and hasattr(import_controller, "watch_folder_pipeline_closed"):
+            import_controller.watch_folder_pipeline_closed.connect(self.on_watch_pipeline_closed)
+        if self.pipeline_mode and hasattr(import_controller, "request_saved"):
+            import_controller.request_saved.connect(self._maybe_start_quiet_ocr)
         if request_controller is not None:
             request_controller.changed.connect(self.schedule_refresh)
         if hasattr(window, "settings"):
@@ -653,6 +769,11 @@ class WatchFolderController(QObject):
     def bind_registry_page(self, page, import_controller) -> None:
         if self._import_controller is None:
             self._import_controller = import_controller
+        if self.pipeline_mode:
+            self._registry_page = page
+            page.watch_import_requested.connect(self.on_watch_button_clicked)
+            self._emit_pipeline_ui_refresh(force=True)
+            return
         page.watch_import_requested.connect(
             lambda: import_controller.import_from_watch_folder(self.get_pending_for_import())
         )
@@ -664,8 +785,19 @@ class WatchFolderController(QObject):
         )
 
     def bind_settings_page(self, page, on_reloaded=None) -> None:
+        if self.pipeline_mode:
+            self._settings_page = page
+            cur = self.settings_service.load()
+            if hasattr(page, "set_watch_rules"):
+                page.set_watch_rules(
+                    outgoing_prefixes=cur.watch_folder_outgoing_prefixes,
+                    incoming_markers=cur.watch_folder_incoming_markers,
+                    ambiguous_policy=cur.watch_folder_ambiguous_policy,
+                    poll_interval_sec=cur.watch_folder_poll_interval_sec,
+                )
+
         def _on_folder_changed(folder_path: str):
-            self.set_watch_folder(folder_path)
+            self.set_watch_folder(folder_path, interactive=self.pipeline_mode)
             if callable(on_reloaded):
                 on_reloaded(self.settings_service.load())
             self.toast_requested.emit(
@@ -680,8 +812,23 @@ class WatchFolderController(QObject):
                 on_reloaded(self.settings_service.load())
             self.toast_requested.emit("Папка сканера", "Список скрытых файлов сброшен.", "info")
 
+        def _on_rules_changed(cfg: dict):
+            changed = self.apply_rules(cfg)
+            if callable(on_reloaded):
+                on_reloaded(self.settings_service.load())
+            if changed:
+                self.toast_requested.emit(
+                    "Правила папки применены",
+                    f"Переклассифицировано файлов: {changed}.",
+                    "info",
+                )
+
         page.watch_folder_changed.connect(_on_folder_changed)
         page.watch_ignored_reset_requested.connect(_on_reset)
+        if hasattr(page, "watch_rules_changed"):
+            page.watch_rules_changed.connect(_on_rules_changed)
+        if self.pipeline_mode and hasattr(page, "watch_baseline_requested"):
+            page.watch_baseline_requested.connect(self.recheck_watch_folder_baseline)
         self.ignored_count_changed.connect(page.set_watch_ignored_count)
 
     def eventFilter(self, watched, event):
@@ -699,6 +846,7 @@ class WatchFolderController(QObject):
         self._rescan_pending = False
         self._debounce_timer.stop()
         self._stabilize_timer.stop()
+        self._stop_pipeline()
         self._cancel_active_scan()
         remaining_workers: list[_WatchFolderScanWorker] = []
         for worker in list(self._stale_scan_workers):

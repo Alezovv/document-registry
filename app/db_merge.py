@@ -184,6 +184,24 @@ class DatabaseMergeService:
             return raw.replace("T", " ")
 
     @staticmethod
+    def _quote_ident(name: str) -> str:
+        ident = str(name or "").strip()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident):
+            raise ValueError(f"Unsafe SQL column identifier: {name!r}")
+        return f'"{ident}"'
+
+    @staticmethod
+    def _semantic_key(record: dict) -> tuple:
+        return (
+            "semantic",
+            str(record.get("received_date") or "").strip().lower(),
+            str(record.get("from_department") or "").strip().lower(),
+            str(record.get("from_person") or "").strip().lower(),
+            str(record.get("to_person") or "").strip().lower(),
+            str(record.get("request_subject") or "").strip().lower(),
+        )
+
+    @staticmethod
     def _business_key(record: dict) -> tuple:
         """
         Вычислить бизнес-ключ записи:
@@ -195,14 +213,7 @@ class DatabaseMergeService:
         if sha:
             return ("fingerprint", sha, size)
 
-        return (
-            "semantic",
-            str(record.get("received_date") or "").strip().lower(),
-            str(record.get("from_department") or "").strip().lower(),
-            str(record.get("from_person") or "").strip().lower(),
-            str(record.get("to_person") or "").strip().lower(),
-            str(record.get("request_subject") or "").strip().lower(),
-        )
+        return DatabaseMergeService._semantic_key(record)
 
     @staticmethod
     def _format_record_label(record: dict) -> str:
@@ -282,6 +293,55 @@ class DatabaseMergeService:
             # Избыточные записи в текущей БД (сохранены после отката)
             for i in range(min_len, len(cur_list)):
                 analysis.only_in_current.append(cur_list[i])
+
+        # Вторичное сопоставление: если одна сторона имеет source_sha256, а другая ещё нет,
+        # не плодим дубликаты при совпадении семантического бизнес-ключа.
+        if analysis.only_in_current and analysis.only_in_rollback:
+            sem_cur: dict[tuple, list[dict]] = {}
+            for rec in analysis.only_in_current:
+                sem_cur.setdefault(self._semantic_key(rec), []).append(rec)
+            matched_cur_ids: set[int] = set()
+            matched_rb_ids: set[int] = set()
+            for rb_rec in analysis.only_in_rollback:
+                rb_has_sha = bool(str(rb_rec.get("source_sha256") or "").strip())
+                sem_key = self._semantic_key(rb_rec)
+                candidates = sem_cur.get(sem_key, [])
+                pair = next(
+                    (
+                        c
+                        for c in candidates
+                        if c["id"] not in matched_cur_ids
+                        and bool(str(c.get("source_sha256") or "").strip()) != rb_has_sha
+                    ),
+                    None,
+                )
+                if pair is None:
+                    continue
+                matched_cur_ids.add(pair["id"])
+                matched_rb_ids.add(rb_rec["id"])
+                diffs = self._compare_records(pair, rb_rec)
+                if diffs:
+                    analysis.conflicts.append(
+                        MergeConflict(
+                            business_key=sem_key,
+                            display_label=self._format_record_label(pair),
+                            current_id=pair["id"],
+                            rollback_id=rb_rec["id"],
+                            diffs=diffs,
+                            current_record=pair,
+                            rollback_record=rb_rec,
+                        )
+                    )
+                else:
+                    analysis.identical_count += 1
+            if matched_cur_ids:
+                analysis.only_in_current = [
+                    r for r in analysis.only_in_current if r["id"] not in matched_cur_ids
+                ]
+            if matched_rb_ids:
+                analysis.only_in_rollback = [
+                    r for r in analysis.only_in_rollback if r["id"] not in matched_rb_ids
+                ]
 
         logger.info(
             "Merge analysis: current=%d, rollback=%d, only_current=%d, "
@@ -471,6 +531,24 @@ class DatabaseMergeService:
                 diffs.append(FieldDiff(field_name, cur_str, rb_str))
         return diffs
 
+    def _is_allowed_merge_source(self, candidate: Path, rollback_db_path: Path) -> bool:
+        try:
+            if candidate.is_symlink() or not candidate.is_file() or candidate.suffix.lower() != ".pdf":
+                return False
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            return False
+
+        rb_parent = rollback_db_path.resolve(strict=False).parent
+        allowed_roots = [
+            rb_parent,
+            self.documents_dir.resolve(strict=False),
+            self.runtime_root.resolve(strict=False),
+        ]
+        if rb_parent.name.lower() == "data":
+            allowed_roots.append(rb_parent.parent)
+        return any(resolved.is_relative_to(root) for root in allowed_roots)
+
     def _resolve_source_file(
         self,
         reference: str,
@@ -486,7 +564,7 @@ class DatabaseMergeService:
             decoded = decode_runtime_path(text, self.runtime_root)
             if decoded is None:
                 return None
-            if decoded.is_file() and decoded.suffix.lower() == ".pdf":
+            if self._is_allowed_merge_source(decoded, rollback_db_path):
                 return decoded.resolve()
             try:
                 rel_parts = decoded.relative_to(Path(os.path.abspath(os.fspath(self.runtime_root)))).parts
@@ -502,22 +580,20 @@ class DatabaseMergeService:
                 self.documents_dir / token_name,
             ]
             for c in token_candidates:
-                try:
-                    if c.is_file() and c.suffix.lower() == ".pdf":
-                        return c.resolve()
-                except OSError:
-                    continue
+                if self._is_allowed_merge_source(c, rollback_db_path):
+                    return c.resolve()
             return None
 
-        # Ищем относительно rollback_db и documents (блокируем выход за пределы через .. и не-PDF)
+        # Ищем относительно rollback_db и documents (блокируем .., симлинки и внешние пути)
         raw = Path(text)
         has_traversal = ".." in raw.parts
         candidates: list[Path] = []
         if not has_traversal:
-            candidates.extend([
-                raw,
-                rollback_db_path.parent / raw,
-            ])
+            if raw.is_absolute():
+                candidates.append(raw)
+            else:
+                candidates.append(rollback_db_path.parent / raw)
+                candidates.append(self.documents_dir / raw)
         if raw.name:
             candidates.extend([
                 rollback_db_path.parent / raw.name,
@@ -527,11 +603,8 @@ class DatabaseMergeService:
                 self.documents_dir / raw.name,
             ])
         for candidate in candidates:
-            try:
-                if candidate.is_file() and candidate.suffix.lower() == ".pdf":
-                    return candidate.resolve()
-            except OSError:
-                continue
+            if self._is_allowed_merge_source(candidate, rollback_db_path):
+                return candidate.resolve()
         return None
 
     def _copy_document_to_runtime(
@@ -737,8 +810,9 @@ class DatabaseMergeService:
         )
 
         placeholders = ", ".join(["?"] * len(cols))
+        quoted_cols = ", ".join(self._quote_ident(col) for col in cols)
         cur = conn.execute(
-            f"INSERT INTO requests ({', '.join(cols)}) VALUES ({placeholders})",
+            f"INSERT INTO requests ({quoted_cols}) VALUES ({placeholders})",
             values,
         )
         new_id = cur.lastrowid
@@ -874,7 +948,7 @@ class DatabaseMergeService:
                 exclude_columns={"id", "created_at", "updated_at"},
                 fallback_received_date=cur_rec["received_date"],
             )
-            set_clause = ", ".join([f"{c} = ?" for c in cols]) + ", updated_at = CURRENT_TIMESTAMP"
+            set_clause = ", ".join([f"{self._quote_ident(c)} = ?" for c in cols]) + ", updated_at = CURRENT_TIMESTAMP"
             vals.append(conflict.current_id)
 
             conn.execute(f"UPDATE requests SET {set_clause} WHERE id = ?", vals)

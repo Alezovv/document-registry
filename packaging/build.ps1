@@ -312,7 +312,12 @@ function Write-PublicUpdateManifest(
 
     $VersionsList = @()
     foreach ($VerKey in ($PreviousEntriesByVersion.Keys | Sort-Object {
-        try { [version]($_ -replace '^v', '') } catch { [version]"0.0.0" }
+        $Clean = ($_ -replace '^v', '')
+        if ($Clean -match '^\s*(\d+)\.(\d+)\.(\d+)') {
+            [int]$Matches[1] * 1000000 + [int]$Matches[2] * 1000 + [int]$Matches[3]
+        } else {
+            0
+        }
     } -Descending)) {
         $EntryObj = $PreviousEntriesByVersion[$VerKey]
         $LocalOldFile = Join-Path $Destination $EntryObj.package

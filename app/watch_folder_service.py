@@ -10,8 +10,10 @@ import threading
 from typing import Callable
 
 
+from app.watch_folder_state import STREAM_HASH_CHUNK_BYTES
+
 logger = logging.getLogger(__name__)
-_HASH_CHUNK_SIZE = 1024 * 1024
+_HASH_CHUNK_SIZE = STREAM_HASH_CHUNK_BYTES  # 64 KB streaming chunks
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,15 +44,20 @@ class WatchFolderService:
 
     def discover_pdfs(self, watch_dir: str | Path | None) -> list[WatchPdfEntry]:
         """Return top-level non-empty PDF entries using scandir + stat only (no file reads)."""
+        _ok, entries = self.discover_pdfs_checked(watch_dir)
+        return entries
+
+    def discover_pdfs_checked(self, watch_dir: str | Path | None) -> tuple[bool, list[WatchPdfEntry]]:
+        """Return ``(ok, entries)`` distinguishing empty folder from inaccessible/error."""
         raw_dir = str(watch_dir or "").strip()
         if not raw_dir:
-            return []
+            return False, []
         folder = Path(raw_dir)
         try:
             if not folder.exists() or not folder.is_dir():
-                return []
+                return False, []
         except OSError:
-            return []
+            return False, []
 
         entries: list[WatchPdfEntry] = []
         active_keys: set[tuple[str, int, int]] = set()
@@ -83,7 +90,7 @@ class WatchFolderService:
                     )
         except OSError as exc:
             logger.warning("Не удалось просканировать папку сканера: %s", exc)
-            return []
+            return False, []
 
         with self._cache_lock:
             stale_keys = [key for key in self._hash_cache if key not in active_keys]
@@ -91,7 +98,7 @@ class WatchFolderService:
                 self._hash_cache.pop(key, None)
 
         entries.sort(key=lambda item: (-item.mtime_ns, item.name_lower))
-        return entries
+        return True, entries
 
     def filter_pending(
         self,
@@ -240,12 +247,27 @@ class WatchFolderService:
         return digest
 
     @staticmethod
+    def is_file_readable(file_path: str | Path) -> bool:
+        """Read-only probe verifying a PDF can be opened without PermissionError/OSError."""
+        path = Path(file_path)
+        try:
+            if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".pdf":
+                return False
+            with path.open("rb") as handle:
+                first_byte = handle.read(1)
+            return bool(first_byte)
+        except OSError:
+            return False
+
+    @staticmethod
     def _compute_file_sha256(
         file_path: Path,
         should_cancel: Callable[[], bool] | None = None,
     ) -> str | None:
         hasher = hashlib.sha256()
         try:
+            if file_path.is_symlink() or not file_path.is_file():
+                return None
             with file_path.open("rb") as handle:
                 while True:
                     if should_cancel is not None and should_cancel():

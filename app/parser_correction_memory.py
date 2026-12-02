@@ -120,12 +120,40 @@ class ParserCorrectionMemory:
             "fields": {field: {"rules": []} for field in LEARNABLE_FIELDS},
         }
 
+    @staticmethod
+    def _parse_positive_int(raw: object) -> int:
+        if isinstance(raw, bool):
+            raise ValueError(f"Boolean is not a valid positive integer: {raw!r}")
+        if isinstance(raw, float):
+            if raw != raw or raw in (float("inf"), float("-inf")):
+                raise ValueError(f"Non-finite float is not valid: {raw!r}")
+        value = int(raw)
+        if value <= 0:
+            raise ValueError(f"Expected positive integer, got {value!r}")
+        return value
+
     def _normalize_rule(self, rule: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(rule, dict):
+            raise TypeError("Rule entry must be a dict")
+        raw_source = rule.get("source", "")
+        raw_source_key = rule.get("source_key", "")
+        raw_target = rule.get("target", "")
+        if not isinstance(raw_source, str) or (
+            raw_source_key is not None and not isinstance(raw_source_key, str)
+        ) or not isinstance(raw_target, str):
+            raise TypeError("Rule string fields must be strings")
+
+        count = self._parse_positive_int(rule["count"]) if "count" in rule else 1
+        source_key = (raw_source_key or "").strip() or _key(raw_source)
+        target = raw_target.strip()
+        if not target or not (raw_source.strip() or source_key):
+            raise ValueError("Rule must have non-empty source/source_key and target")
+
         normalized = {
-            "source": str(rule.get("source", "") or ""),
-            "source_key": str(rule.get("source_key", "") or ""),
-            "target": str(rule.get("target", "") or ""),
-            "count": max(1, int(rule.get("count", 1) or 1)),
+            "source": raw_source,
+            "source_key": source_key,
+            "target": raw_target,
+            "count": count,
             "contexts": [],
         }
         contexts = rule.get("contexts", [])
@@ -136,9 +164,14 @@ class ParserCorrectionMemory:
                 key = str(item.get("key", "") or "").strip()
                 if not key:
                     continue
+                try:
+                    ctx_count = self._parse_positive_int(item["count"]) if "count" in item else 1
+                except (ValueError, TypeError, OverflowError) as error:
+                    logger.warning("Пропущен повреждённый контекст правила parser: %s", error)
+                    continue
                 normalized["contexts"].append({
                     "key": key,
-                    "count": max(1, int(item.get("count", 1) or 1)),
+                    "count": ctx_count,
                     "document_type": str(item.get("document_type", "") or ""),
                     "zone": str(item.get("zone", "") or ""),
                     "source": str(item.get("source", "") or ""),
@@ -150,13 +183,21 @@ class ParserCorrectionMemory:
             return self._empty()
         try:
             loaded = json.loads(self.path.read_text(encoding="utf-8-sig"))
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             logger.warning("Не удалось прочитать память исправлений parser: %s", error)
             return self._empty()
         if not isinstance(loaded, dict):
+            logger.warning("Память исправлений parser имеет неверный корневой тип: %s", type(loaded).__name__)
             return self._empty()
 
-        version = int(loaded.get("version", 0) or 0)
+        raw_version = loaded.get("version", 0)
+        try:
+            if isinstance(raw_version, bool):
+                raise ValueError("boolean version")
+            version = int(raw_version)
+        except (ValueError, TypeError, OverflowError) as error:
+            logger.warning("Некорректная версия памяти исправлений parser (%r): %s", raw_version, error)
+            return self._empty()
         if version not in {1, self.VERSION}:
             return self._empty()
 
@@ -167,9 +208,17 @@ class ParserCorrectionMemory:
                 field_data = old_fields.get(field, {})
                 rules = field_data.get("rules", []) if isinstance(field_data, dict) else []
                 if isinstance(rules, list):
-                    migrated["fields"][field]["rules"] = [
-                        self._normalize_rule(rule) for rule in rules if isinstance(rule, dict)
-                    ]
+                    valid_rules: list[dict[str, Any]] = []
+                    for rule in rules:
+                        try:
+                            valid_rules.append(self._normalize_rule(rule))
+                        except (ValueError, TypeError, OverflowError, AttributeError) as error:
+                            logger.warning(
+                                "Пропущено повреждённое правило памяти исправлений (%s): %s",
+                                field,
+                                error,
+                            )
+                    migrated["fields"][field]["rules"] = valid_rules
         if version == 1:
             logger.info("Память исправлений parser v1 загружена в совместимом формате v2")
         return migrated

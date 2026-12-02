@@ -573,6 +573,7 @@ class DirectOnnxOcrEngine:
             if crop.size > 0 and crop.shape[0] > 0 and crop.shape[1] > 0:
                 crops.append(crop)
                 valid_polys.append(poly)
+        del bgr
 
         score_thresh = 0.0 if text_rec_score_thresh is None else float(text_rec_score_thresh)
         rec_texts: list[str] = []

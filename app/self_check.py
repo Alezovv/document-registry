@@ -32,6 +32,8 @@ class SelfCheckResult:
 REQUIRED_IMPORTS: tuple[tuple[str, str], ...] = (
     ("PySide6", "GUI"),
     ("PySide6.QtSvg", "Qt SVG"),
+    ("PySide6.QtPdf", "Qt PDF"),
+    ("PySide6.QtPdfWidgets", "Qt PDF Widgets"),
     ("numpy", "NumPy"),
     ("cv2", "OpenCV"),
     ("pymupdf", "PyMuPDF"),

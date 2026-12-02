@@ -18,6 +18,22 @@ from app.models import Request
 
 logger = logging.getLogger(__name__)
 
+_STORAGE_LOCKS_GUARD = threading.Lock()
+_STORAGE_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_storage_lock(root_dir: Path) -> threading.RLock:
+    try:
+        key = str(root_dir.resolve(strict=False)).casefold()
+    except OSError:
+        key = str(root_dir.absolute()).casefold()
+    with _STORAGE_LOCKS_GUARD:
+        lock = _STORAGE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _STORAGE_LOCKS[key] = lock
+        return lock
+
 
 class DocumentError(RuntimeError):
     """Base error for document storage operations."""
@@ -130,6 +146,10 @@ class DocumentService:
     def clear_caches(self) -> None:
         with self._hash_cache_lock:
             self._hash_cache.clear()
+
+    def mutation_lock(self) -> threading.RLock:
+        """Return a process-local reentrant lock scoped to this documents directory."""
+        return _get_storage_lock(self.documents_dir)
 
     @staticmethod
     def _canonical_existing_path(path: Path) -> Path:
@@ -303,6 +323,13 @@ class DocumentService:
             raise InvalidDocumentError(f"PDF-файл не найден: {path}")
         if path.suffix.lower() != ".pdf":
             raise InvalidDocumentError("Можно сохранять только PDF-файлы.")
+        try:
+            with path.open("rb") as handle:
+                header = handle.read(1024)
+        except OSError as error:
+            raise InvalidDocumentError(f"Не удалось прочитать PDF-файл {path}: {error}") from error
+        if b"%PDF-" not in header:
+            raise InvalidDocumentError("Файл не является корректным PDF (отсутствует сигнатура %PDF-).")
 
     def calculate_file_hash(self, file_path: str | Path) -> str | None:
         path = Path(file_path)
@@ -369,6 +396,36 @@ class DocumentService:
                 sha256.update(chunk)
         return sha256.hexdigest().lower()
 
+    def _publish_temp_atomically(self, temp_name: str, source: Path) -> Path:
+        """Atomically reserve a collision-free PDF target and publish temp file."""
+        with self.mutation_lock():
+            index = 1
+            while True:
+                candidate = (
+                    self.documents_dir / source.name
+                    if index == 1
+                    else self.documents_dir / f"{source.stem} ({index}){source.suffix}"
+                )
+                try:
+                    reserved_fd = os.open(
+                        str(candidate),
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                        0o666,
+                    )
+                    os.close(reserved_fd)
+                except FileExistsError:
+                    index += 1
+                    continue
+                try:
+                    os.replace(temp_name, str(candidate))
+                    return candidate
+                except Exception:
+                    try:
+                        candidate.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+
     def store_document(
         self,
         source_path: str | Path,
@@ -382,37 +439,27 @@ class DocumentService:
         expected_digest = str(expected_sha256 or "").strip().lower()
 
         try:
-            if self._same_directory(source.parent, self.documents_dir):
-                related = self.find_related_request(source)
-                occupied_by_other = related is not None and (
-                    owner_request_id is None or related.id != owner_request_id
-                )
-                if not occupied_by_other:
-                    if expected_digest and self._hash_file_fresh(source) != expected_digest:
-                        raise DocumentStorageError(
-                            "Исходный PDF-файл изменился после распознавания. Повторите импорт документа."
+            with self.mutation_lock():
+                if self._same_directory(source.parent, self.documents_dir):
+                    related = self.find_related_request(source)
+                    occupied_by_other = related is not None and (
+                        owner_request_id is None or related.id != owner_request_id
+                    )
+                    if not occupied_by_other:
+                        if expected_digest and self._hash_file_fresh(source) != expected_digest:
+                            raise DocumentStorageError(
+                                "Исходный PDF-файл изменился после распознавания. Повторите импорт документа."
+                            )
+                        return StoredDocument(
+                            self._canonical_existing_path(source),
+                            created=False,
                         )
-                    return StoredDocument(
-                        self._canonical_existing_path(source),
-                        created=False,
-                    )
-
-            destination = self._unique_destination(source)
-            if destination.exists():
-                if expected_digest and self._hash_file_fresh(destination) != expected_digest:
-                    raise DocumentStorageError(
-                        "Исходный PDF-файл изменился после распознавания. Повторите импорт документа."
-                    )
-                return StoredDocument(
-                    self._canonical_existing_path(destination),
-                    created=False,
-                )
 
             temp_fd: int | None = None
             temp_name: str | None = None
             try:
                 temp_fd, temp_name = tempfile.mkstemp(
-                    prefix=f".{destination.name}.",
+                    prefix=f".{source.name}.",
                     suffix=".part",
                     dir=self.documents_dir,
                 )
@@ -435,7 +482,8 @@ class DocumentService:
                     shutil.copystat(source, temp_name)
                 except OSError:
                     pass
-                os.replace(temp_name, destination)
+                with self.mutation_lock():
+                    destination = self._publish_temp_atomically(temp_name, source)
                 temp_name = None
             finally:
                 if temp_fd is not None:
@@ -486,24 +534,25 @@ class DocumentService:
         return TrashStats(file_count, size_bytes)
 
     def stage_trash_cleanup(self) -> StagedTrash | None:
-        stats = self.get_trash_stats()
-        if not self.trash_dir.exists():
-            return None
+        with self.mutation_lock():
+            stats = self.get_trash_stats()
+            if not self.trash_dir.exists():
+                return None
 
-        staged = self.trash_dir.parent / f".trash_cleanup_{uuid.uuid4().hex}"
-        try:
-            self.trash_dir.replace(staged)
-            self.trash_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as error:
-            if staged.exists() and not self.trash_dir.exists():
-                try:
-                    staged.replace(self.trash_dir)
-                except OSError:
-                    logger.exception("Не удалось откатить подготовку очистки корзины")
-            raise DocumentStorageError(
-                f"Не удалось подготовить корзину к очистке: {error}"
-            ) from error
-        return StagedTrash(staged, stats)
+            staged = self.trash_dir.parent / f".trash_cleanup_{uuid.uuid4().hex}"
+            try:
+                self.trash_dir.replace(staged)
+                self.trash_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                if staged.exists() and not self.trash_dir.exists():
+                    try:
+                        staged.replace(self.trash_dir)
+                    except OSError:
+                        logger.exception("Не удалось откатить подготовку очистки корзины")
+                raise DocumentStorageError(
+                    f"Не удалось подготовить корзину к очистке: {error}"
+                ) from error
+            return StagedTrash(staged, stats)
 
     @staticmethod
     def _merge_directory_without_overwrite(source: Path, destination: Path) -> None:
@@ -529,46 +578,48 @@ class DocumentService:
         source.rmdir()
 
     def rollback_staged_trash(self, staged: StagedTrash | None) -> None:
-        if staged is None or not staged.path.exists():
-            return
+        with self.mutation_lock():
+            if staged is None or not staged.path.exists():
+                return
 
-        # Keep any entries created after staging. Never rmtree the live trash
-        # before the old tree has been restored: a failed rename must not erase
-        # either generation of files.
-        holding = self.trash_dir.with_name(
-            f".{self.trash_dir.name}.rollback_{uuid.uuid4().hex}"
-        )
-        moved_current = False
-        try:
-            if self.trash_dir.exists():
-                self.trash_dir.replace(holding)
-                moved_current = True
+            # Keep any entries created after staging. Never rmtree the live trash
+            # before the old tree has been restored: a failed rename must not erase
+            # either generation of files.
+            holding = self.trash_dir.with_name(
+                f".{self.trash_dir.name}.rollback_{uuid.uuid4().hex}"
+            )
+            moved_current = False
             try:
-                staged.path.replace(self.trash_dir)
-            except OSError:
-                # Best-effort restoration of the newer tree if the old staged
-                # tree could not be moved back into place.
-                if moved_current and holding.exists() and not self.trash_dir.exists():
-                    holding.replace(self.trash_dir)
-                raise
+                if self.trash_dir.exists():
+                    self.trash_dir.replace(holding)
+                    moved_current = True
+                try:
+                    staged.path.replace(self.trash_dir)
+                except OSError:
+                    # Best-effort restoration of the newer tree if the old staged
+                    # tree could not be moved back into place.
+                    if moved_current and holding.exists() and not self.trash_dir.exists():
+                        holding.replace(self.trash_dir)
+                    raise
 
-            if moved_current and holding.exists():
-                self._merge_directory_without_overwrite(holding, self.trash_dir)
-        except OSError as error:
-            retained_at = f" Данные сохранены во временном каталоге: {holding}" if holding.exists() else ""
-            raise DocumentStorageError(
-                f"Не удалось вернуть корзину после отката: {error}.{retained_at}"
-            ) from error
+                if moved_current and holding.exists():
+                    self._merge_directory_without_overwrite(holding, self.trash_dir)
+            except OSError as error:
+                retained_at = f" Данные сохранены во временном каталоге: {holding}" if holding.exists() else ""
+                raise DocumentStorageError(
+                    f"Не удалось вернуть корзину после отката: {error}.{retained_at}"
+                ) from error
 
     def finalize_staged_trash(self, staged: StagedTrash | None) -> None:
-        if staged is None or not staged.path.exists():
-            return
-        try:
-            shutil.rmtree(staged.path)
-        except OSError as error:
-            raise DocumentStorageError(
-                f"История очищена, но не удалось окончательно удалить файлы корзины: {error}"
-            ) from error
+        with self.mutation_lock():
+            if staged is None or not staged.path.exists():
+                return
+            try:
+                shutil.rmtree(staged.path)
+            except OSError as error:
+                raise DocumentStorageError(
+                    f"История очищена, но не удалось окончательно удалить файлы корзины: {error}"
+                ) from error
 
     def _owner_trash_dir(self, owner_id: int | None) -> Path:
         name = f"request_{owner_id}" if owner_id is not None else "untracked"
@@ -589,73 +640,75 @@ class DocumentService:
         path: str | Path,
         owner_id: int | None = None,
     ) -> Path | None:
-        source = self.normalize_path(path)
-        if not source.exists() and not source.is_symlink():
-            return None
-        if source.is_symlink() or not source.is_file():
-            logger.warning("Отказ перемещения в корзину не-файла или симлинка: %s", source)
-            return None
-        if source.suffix.lower() != ".pdf":
-            logger.warning("Отказ перемещения в корзину файла с расширением != .pdf: %s", source)
-            return None
-        if not self._is_strictly_inside_dir(source, self.documents_dir):
-            logger.warning("Отказ перемещения в корзину файла вне каталога документов: %s", source)
-            return None
+        with self.mutation_lock():
+            source = self.normalize_path(path)
+            if not source.exists() and not source.is_symlink():
+                return None
+            if source.is_symlink() or not source.is_file():
+                logger.warning("Отказ перемещения в корзину не-файла или симлинка: %s", source)
+                return None
+            if source.suffix.lower() != ".pdf":
+                logger.warning("Отказ перемещения в корзину файла с расширением != .pdf: %s", source)
+                return None
+            if not self._is_strictly_inside_dir(source, self.documents_dir):
+                logger.warning("Отказ перемещения в корзину файла вне каталога документов: %s", source)
+                return None
 
-        target_dir = self._owner_trash_dir(owner_id)
-        target = target_dir / source.name
-        if target.exists():
-            index = 2
-            while True:
-                candidate = target_dir / f"{source.stem} ({index}){source.suffix}"
-                if not candidate.exists():
-                    target = candidate
-                    break
-                index += 1
+            target_dir = self._owner_trash_dir(owner_id)
+            target = target_dir / source.name
+            if target.exists():
+                index = 2
+                while True:
+                    candidate = target_dir / f"{source.stem} ({index}){source.suffix}"
+                    if not candidate.exists():
+                        target = candidate
+                        break
+                    index += 1
 
-        try:
-            shutil.move(str(source), str(target))
-            return target
-        except OSError as error:
-            raise DocumentStorageError(
-                f"Не удалось переместить документ в корзину: {error}"
-            ) from error
+            try:
+                shutil.move(str(source), str(target))
+                return target
+            except OSError as error:
+                raise DocumentStorageError(
+                    f"Не удалось переместить документ в корзину: {error}"
+                ) from error
 
     def restore_from_trash(
         self,
         trash_path: str | Path,
         destination: str | Path,
     ) -> Path:
-        source = self.normalize_path(trash_path)
-        target = self.normalize_path(destination)
-        if source.is_symlink() or not source.is_file():
-            raise DocumentStorageError(f"Файл в корзине не найден или недопустим: {source}")
-        if source.suffix.lower() != ".pdf":
-            raise DocumentStorageError(f"Недопустимый тип файла в корзине: {source}")
-        if not self._is_strictly_inside_dir(source, self.trash_dir):
-            raise DocumentStorageError(f"Файл вне каталога корзины: {source}")
-        if target.suffix.lower() != ".pdf" or not self._is_strictly_inside_dir(target, self.documents_dir):
-            raise DocumentStorageError(f"Недопустимый целевой путь восстановления: {target}")
+        with self.mutation_lock():
+            source = self.normalize_path(trash_path)
+            target = self.normalize_path(destination)
+            if source.is_symlink() or not source.is_file():
+                raise DocumentStorageError(f"Файл в корзине не найден или недопустим: {source}")
+            if source.suffix.lower() != ".pdf":
+                raise DocumentStorageError(f"Недопустимый тип файла в корзине: {source}")
+            if not self._is_strictly_inside_dir(source, self.trash_dir):
+                raise DocumentStorageError(f"Файл вне каталога корзины: {source}")
+            if target.suffix.lower() != ".pdf" or not self._is_strictly_inside_dir(target, self.documents_dir):
+                raise DocumentStorageError(f"Недопустимый целевой путь восстановления: {target}")
 
-        # Never attach an existing, unrelated document to the restored request.
-        # Preserve both files by choosing a collision-free destination.
-        if target.exists():
-            base_target = target
-            index = 2
-            while target.exists():
-                target = base_target.with_name(
-                    f"{base_target.stem} ({index}){base_target.suffix}"
-                )
-                index += 1
+            # Never attach an existing, unrelated document to the restored request.
+            # Preserve both files by choosing a collision-free destination.
+            if target.exists():
+                base_target = target
+                index = 2
+                while target.exists():
+                    target = base_target.with_name(
+                        f"{base_target.stem} ({index}){base_target.suffix}"
+                    )
+                    index += 1
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            shutil.move(str(source), str(target))
-            return target
-        except OSError as error:
-            raise DocumentStorageError(
-                f"Не удалось восстановить документ из корзины: {error}"
-            ) from error
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.move(str(source), str(target))
+                return target
+            except OSError as error:
+                raise DocumentStorageError(
+                    f"Не удалось восстановить документ из корзины: {error}"
+                ) from error
 
     def find_latest_trashed(
         self,
@@ -741,45 +794,46 @@ class DocumentService:
         return None
 
     def delete_untracked_document(self, path: str | Path) -> DocumentDeleteResult:
-        target = self.normalize_path(path)
-        try:
-            resolved_root = self.documents_dir.resolve(strict=False)
-            resolved_target = target.resolve(strict=False)
-            # Do not allow traversal, symlinks, or paths outside the application's
-            # document store to turn this method into an arbitrary-file delete.
-            resolved_target.relative_to(resolved_root)
-        except ValueError as error:
-            raise DocumentStorageError(
-                "Удаление разрешено только внутри каталога документов."
-            ) from error
-        except (OSError, RuntimeError) as error:
-            raise DocumentStorageError(
-                f"Не удалось проверить путь документа: {error}"
-            ) from error
+        with self.mutation_lock():
+            target = self.normalize_path(path)
+            try:
+                resolved_root = self.documents_dir.resolve(strict=False)
+                resolved_target = target.resolve(strict=False)
+                # Do not allow traversal, symlinks, or paths outside the application's
+                # document store to turn this method into an arbitrary-file delete.
+                resolved_target.relative_to(resolved_root)
+            except ValueError as error:
+                raise DocumentStorageError(
+                    "Удаление разрешено только внутри каталога документов."
+                ) from error
+            except (OSError, RuntimeError) as error:
+                raise DocumentStorageError(
+                    f"Не удалось проверить путь документа: {error}"
+                ) from error
 
-        if resolved_target == resolved_root:
-            raise DocumentStorageError("Нельзя удалить сам каталог документов.")
-        if target.is_symlink():
-            raise DocumentStorageError("Удаление символических ссылок запрещено.")
-        if not target.exists():
-            raise FileNotFoundError(target)
-        if not target.is_file():
-            raise DocumentStorageError("Можно удалять только файлы.")
+            if resolved_target == resolved_root:
+                raise DocumentStorageError("Нельзя удалить сам каталог документов.")
+            if target.is_symlink():
+                raise DocumentStorageError("Удаление символических ссылок запрещено.")
+            if not target.exists():
+                raise FileNotFoundError(target)
+            if not target.is_file():
+                raise DocumentStorageError("Можно удалять только файлы.")
 
-        target_dir = self._owner_trash_dir(None)
-        trash_target = target_dir / target.name
-        if trash_target.exists():
-            index = 2
-            while True:
-                candidate = target_dir / f"{target.stem} ({index}){target.suffix}"
-                if not candidate.exists():
-                    trash_target = candidate
-                    break
-                index += 1
-        try:
-            shutil.move(str(target), str(trash_target))
-        except OSError as error:
-            raise DocumentStorageError(
-                f"Не удалось переместить несвязанный файл в корзину: {error}"
-            ) from error
-        return DocumentDeleteResult(target, None, True, trashed_path=trash_target)
+            target_dir = self._owner_trash_dir(None)
+            trash_target = target_dir / target.name
+            if trash_target.exists():
+                index = 2
+                while True:
+                    candidate = target_dir / f"{target.stem} ({index}){target.suffix}"
+                    if not candidate.exists():
+                        trash_target = candidate
+                        break
+                    index += 1
+            try:
+                shutil.move(str(target), str(trash_target))
+            except OSError as error:
+                raise DocumentStorageError(
+                    f"Не удалось переместить несвязанный файл в корзину: {error}"
+                ) from error
+            return DocumentDeleteResult(target, None, True, trashed_path=trash_target)

@@ -195,6 +195,11 @@ class WindowLifecycleMixin:
         for stale_scan in getattr(watch_folder, "_stale_scan_workers", ()) or ():
             tasks.append(("фоновое сканирование папки сканера", stale_scan))
         tasks.append(("фоновый предпрогон папки сканера", getattr(watch_folder, "_prefetch_worker", None)))
+        tasks.append(("первичная индексация папки наблюдения", getattr(watch_folder, "_baseline_worker", None)))
+        tasks.append(("фоновый опрос папки наблюдения", getattr(watch_folder, "_pipeline_scan_worker", None)))
+        tasks.append(("фоновое распознавание папки наблюдения", getattr(watch_folder, "_ocr_worker", None)))
+        for stale_watch in getattr(watch_folder, "_stale_watch_workers", ()) or ():
+            tasks.append(("фоновая задача папки наблюдения", stale_watch))
 
         export = getattr(self, "export_controller", None)
         tasks.append(("экспорт Excel", getattr(export, "worker", None)))
@@ -401,21 +406,19 @@ class WindowLifecycleMixin:
         if closing_for_update:
             self._flush_notes_if_loaded()
 
-        # 1. Close import controller dialogs and stop OCR workers
-        if hasattr(self, "import_controller") and self.import_controller is not None:
+        # 1. Stop import workers first without tearing down interactive dialogs
+        # until we confirm background shutdown tasks have exited.
+        import_ctrl = getattr(self, "import_controller", None)
+        if import_ctrl is not None:
             try:
-                self.import_controller.close_active_dialogs()
+                if hasattr(import_ctrl, "stop_workers_only"):
+                    import_ctrl.stop_workers_only()
+                else:
+                    import_ctrl.close_active_dialogs()
             except Exception:
-                logger.exception("Ошибка при закрытии диалогов import_controller")
+                logger.exception("Ошибка при остановке воркеров import_controller")
 
-        # 2. Close request controller active dialog
-        if hasattr(self, "request_controller") and self.request_controller is not None:
-            try:
-                self.request_controller.close_active_dialog()
-            except Exception:
-                logger.exception("Ошибка при закрытии диалогов request_controller")
-
-        # 3. Stop OCR diagnostics thread and integrity check worker if running
+        # 2. Stop OCR diagnostics thread and integrity check worker if running
         if hasattr(self, "ocr_diagnostics_controller") and self.ocr_diagnostics_controller is not None:
             try:
                 thread = getattr(self.ocr_diagnostics_controller, "_thread", None)
@@ -513,7 +516,70 @@ class WindowLifecycleMixin:
             except Exception:
                 pass
 
-        # 8. Close any remaining registered dialogs
+        still_running = self._running_shutdown_tasks()
+        if still_running:
+            if closing_for_update:
+                updates = getattr(self, "update_controller", None)
+                if updates is not None:
+                    for attr in (
+                        "_check_thread",
+                        "_rollback_check_thread",
+                        "_prepare_thread",
+                        "_rollback_backup_thread",
+                    ):
+                        t = getattr(updates, attr, None)
+                        try:
+                            if t is not None and t.isRunning():
+                                t.requestInterruption()
+                                t.quit()
+                                t.wait(1500)
+                        except Exception:
+                            pass
+                try:
+                    for thread in list(self.findChildren(QThread)):
+                        try:
+                            if thread.isRunning():
+                                thread.requestInterruption()
+                                thread.quit()
+                                thread.wait(1500)
+                                if thread.isRunning():
+                                    thread.setParent(None)
+                        except RuntimeError:
+                            continue
+                except Exception:
+                    pass
+                still_after_wait = self._running_shutdown_tasks()
+                if still_after_wait:
+                    logger.warning(
+                        "Закрытие для обновления/отката при ещё завершающихся потоках: %s",
+                        ", ".join(dict.fromkeys(still_after_wait)),
+                    )
+            else:
+                WindowLifecycleMixin._restore_window_subsystems(self)
+                event.ignore()
+                details = ", ".join(dict.fromkeys(still_running))
+                QMessageBox.information(
+                    self,
+                    "Завершение операций",
+                    "Программа ещё останавливает фоновые операции:\n"
+                    f"{details}\n\n"
+                    "Данные не будут закрыты принудительно. Подождите завершения остановки и повторите закрытие.",
+                )
+                return
+
+        # 8. Close interactive controller dialogs only after shutdown is confirmed
+        if import_ctrl is not None:
+            try:
+                import_ctrl.close_active_dialogs()
+            except Exception:
+                logger.exception("Ошибка при закрытии диалогов import_controller")
+        if hasattr(self, "request_controller") and self.request_controller is not None:
+            try:
+                self.request_controller.close_active_dialog()
+            except Exception:
+                logger.exception("Ошибка при закрытии диалогов request_controller")
+
+        # 9. Close any remaining registered dialogs
         for dialog in list(self._active_dialogs):
             try:
                 if isValid(dialog) and dialog.isVisible():
@@ -525,7 +591,7 @@ class WindowLifecycleMixin:
                 pass
         self._active_dialogs.clear()
 
-        # 9. Also check all top-level QDialogs in the application to ensure clean exit
+        # 10. Also check all top-level QDialogs in the application to ensure clean exit
         app = QApplication.instance()
         if app is not None:
             for widget in app.topLevelWidgets():
@@ -537,30 +603,5 @@ class WindowLifecycleMixin:
                             widget.reject()
                 except Exception:
                     pass
-
-        # Never destroy a QObject tree while one of its QThreads still runs.
-        # A bounded wait keeps shutdown responsive; if native OCR/SQLite/file
-        # I/O has not yielded yet, keep the main window alive and let the user
-        # close it again once cancellation completes.
-        still_running = self._running_shutdown_tasks()
-        if still_running:
-            if closing_for_update:
-                logger.warning(
-                    "Закрытие для обновления/отката при ещё завершающихся потоках: %s",
-                    ", ".join(dict.fromkeys(still_running)),
-                )
-                event.accept()
-                return
-            WindowLifecycleMixin._restore_window_subsystems(self)
-            event.ignore()
-            details = ", ".join(dict.fromkeys(still_running))
-            QMessageBox.information(
-                self,
-                "Завершение операций",
-                "Программа ещё останавливает фоновые операции:\n"
-                f"{details}\n\n"
-                "Данные не будут закрыты принудительно. Подождите завершения остановки и повторите закрытие.",
-            )
-            return
 
         event.accept()

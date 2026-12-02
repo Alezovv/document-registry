@@ -55,7 +55,6 @@ class FilenameParsingMixin:
         pair_match = re.search(
             rf"(?P<from>{fio_loose})\s*[-—–]\s*(?P<to>{fio_loose})",
             cleaned,
-            flags=re.IGNORECASE,
         )
         if pair_match:
             meta["from_person"] = cls._normalize_person_name(pair_match.group("from"))

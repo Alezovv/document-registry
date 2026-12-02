@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 import json
 import logging
 import os
 from pathlib import Path
+import shutil
 
 from app.database import Database
 from app.document_service import (
@@ -42,6 +44,12 @@ class RequestService:
         )
         self.parser_corrections = ParserCorrectionMemory.for_data_dir(self.database.data_dir)
         self.fingerprints = DocumentFingerprintService(self.documents)
+
+    def _storage_lock(self):
+        lock_fn = getattr(self.documents, "mutation_lock", None)
+        if callable(lock_fn):
+            return lock_fn()
+        return nullcontext()
 
     @staticmethod
     def _release_transient_import_payload(request: Request) -> None:
@@ -119,32 +127,33 @@ class RequestService:
         return self.documents.get_trash_stats()
 
     def clear_history(self) -> TrashStats:
-        staged = self.documents.stage_trash_cleanup()
-        stats = staged.stats if staged is not None else TrashStats(0, 0)
-        try:
-            self.database.clear_history()
-        except Exception:
+        with self._storage_lock():
+            staged = self.documents.stage_trash_cleanup()
+            stats = staged.stats if staged is not None else TrashStats(0, 0)
             try:
-                self.documents.rollback_staged_trash(staged)
-            except DocumentStorageError:
-                logger.exception("Не удалось вернуть корзину после ошибки очистки истории")
-            raise
+                self.database.clear_history()
+            except Exception:
+                try:
+                    self.documents.rollback_staged_trash(staged)
+                except DocumentStorageError:
+                    logger.exception("Не удалось вернуть корзину после ошибки очистки истории")
+                raise
 
-        try:
-            self.documents.finalize_staged_trash(staged)
-        except DocumentStorageError as error:
-            # The database history is already cleared at this point. Keep the
-            # undeleted files visible in the normal trash directory so the
-            # user can retry cleanup instead of leaving a hidden orphan folder.
             try:
-                self.documents.rollback_staged_trash(staged)
-            except DocumentStorageError:
-                logger.exception("Не удалось вернуть корзину после ошибки финальной очистки")
-            raise DocumentStorageError(
-                "История очищена, но файлы корзины удалить не удалось. "
-                "Корзина сохранена; повторите очистку."
-            ) from error
-        return stats
+                self.documents.finalize_staged_trash(staged)
+            except DocumentStorageError as error:
+                # The database history is already cleared at this point. Keep the
+                # undeleted files visible in the normal trash directory so the
+                # user can retry cleanup instead of leaving a hidden orphan folder.
+                try:
+                    self.documents.rollback_staged_trash(staged)
+                except DocumentStorageError:
+                    logger.exception("Не удалось вернуть корзину после ошибки финальной очистки")
+                raise DocumentStorageError(
+                    "История очищена, но файлы корзины удалить не удалось. "
+                    "Корзина сохранена; повторите очистку."
+                ) from error
+            return stats
 
     def set_documents_dir(self, documents_dir: str | Path) -> None:
         self.documents.set_documents_dir(documents_dir)
@@ -158,6 +167,10 @@ class RequestService:
             request.completed_date = ""
 
     def create_request(self, request: Request) -> int:
+        with self._storage_lock():
+            return self._create_request_locked(request)
+
+    def _create_request_locked(self, request: Request) -> int:
         self._normalize_completion_date(request)
         ocr_text = str(getattr(request, "_ocr_text", "") or "").strip()
         parser_diagnostics = compact_parser_diagnostics(getattr(request, "_parser_diagnostics", {}) or {})
@@ -230,6 +243,10 @@ class RequestService:
         return request_id
 
     def update_request(self, request: Request, action: str = "update") -> None:
+        with self._storage_lock():
+            self._update_request_locked(request, action=action)
+
+    def _update_request_locked(self, request: Request, action: str = "update") -> None:
         self._normalize_completion_date(request)
         ocr_text = getattr(request, "_ocr_text", None)
         raw_parser_diagnostics = getattr(request, "_parser_diagnostics", None)
@@ -380,8 +397,13 @@ class RequestService:
     def backfill_document_fingerprints(self, *, limit: int | None = None) -> int:
         return self.fingerprints.backfill_missing(limit=limit)
 
-    def get_duplicate_document_groups(self):
-        return self.fingerprints.duplicate_groups(backfill=True)
+    def get_duplicate_document_groups(
+        self,
+        *,
+        backfill: bool = False,
+        limit: int | None = None,
+    ):
+        return self.fingerprints.duplicate_groups(backfill=backfill, limit=limit)
 
     def get_duplicate_map(self) -> dict[int, dict]:
         return self.database.get_duplicate_map()
@@ -457,6 +479,10 @@ class RequestService:
         return False
 
     def delete_request(self, request_id: int) -> bool:
+        with self._storage_lock():
+            return self._delete_request_locked(request_id)
+
+    def _delete_request_locked(self, request_id: int) -> bool:
         request = self.database.get_request(request_id)
         if request is None:
             return False
@@ -495,6 +521,10 @@ class RequestService:
         return removed
 
     def restore_request_from_history(self, history_id: int) -> bool:
+        with self._storage_lock():
+            return self._restore_request_from_history_locked(history_id)
+
+    def _restore_request_from_history_locked(self, history_id: int) -> bool:
         record = self.database.get_history_record(history_id)
         if record is None or not record["snapshot"]:
             raise ValueError("Не найден снапшот для этой записи истории.")
@@ -509,6 +539,22 @@ class RequestService:
             expected_existing
             if expected_existing is not None
             else (self.documents.documents_dir / expected_name if expected_name else None)
+        )
+        expected_sha = str(snapshot.get("source_sha256") or "").strip().lower()
+        exact_trash = snapshot.get("_trash_path")
+        exact_trash_path = (
+            Path(self.database.decode_runtime_reference(exact_trash))
+            if exact_trash
+            else None
+        )
+        pre_trash_candidate = (
+            exact_trash_path
+            if exact_trash_path is not None and exact_trash_path.exists()
+            else (
+                self.documents.find_latest_trashed(expected_source, request_id)
+                if expected_source
+                else None
+            )
         )
         source_override = str(expected_target) if expected_target is not None else ""
         expected_restored_from: Path | None = None
@@ -532,19 +578,22 @@ class RequestService:
                 ):
                     current_trash = self.documents.move_to_trash(current_path, request_id)
 
-            if expected_target is not None and not expected_target.exists():
-                exact_trash = snapshot.get("_trash_path")
-                exact_trash_path = (
-                    Path(self.database.decode_runtime_reference(exact_trash))
-                    if exact_trash
-                    else None
-                )
-                trash_candidate = (
-                    exact_trash_path
-                    if exact_trash_path is not None and exact_trash_path.exists()
-                    else self.documents.find_latest_trashed(expected_source, request_id)
-                )
+            needs_trash_restore = False
+            if expected_target is not None:
+                if not expected_target.exists():
+                    needs_trash_restore = True
+                elif self._is_document_referenced_by_other(
+                    str(expected_target), exclude_request_id=request_id
+                ):
+                    needs_trash_restore = True
+                elif expected_sha and pre_trash_candidate is not None:
+                    fp = self.fingerprints.fingerprint(expected_target)
+                    actual_sha = str(getattr(fp, "sha256", "") or "").strip().lower()
+                    if actual_sha and actual_sha != expected_sha:
+                        needs_trash_restore = True
 
+            if expected_target is not None and needs_trash_restore:
+                trash_candidate = pre_trash_candidate
                 if trash_candidate is not None:
                     expected_restored_from = trash_candidate
                     restored_path = self.documents.restore_from_trash(
@@ -581,7 +630,7 @@ class RequestService:
             ):
                 try:
                     expected_restored_from.parent.mkdir(parents=True, exist_ok=True)
-                    restored_target_path.replace(expected_restored_from)
+                    shutil.move(str(restored_target_path), str(expected_restored_from))
                 except OSError:
                     logger.exception(
                         "Не удалось откатить восстановление исторического PDF %s",

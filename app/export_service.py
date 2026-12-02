@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 import re
+import tempfile
 from typing import Iterable
 
 
@@ -12,6 +13,11 @@ from app.models import Request
 
 
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_SAFE_PHONE_RE = re.compile(r"^\+\s*\d(?:[\d\s\-]|\(\d{1,5}\)){6,24}\d$")
+_SAFE_PLAIN_AFTER_SIGN_RE = re.compile(
+    r"^[+\-]\s*(?![A-Za-z]{1,3}\d+\b)[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z0-9\s.,№\-]*$"
+)
+_FORMULA_META_CHARS_RE = re.compile(r"[=|$'\"()*+/^&<>!:;\\]")
 _DDE_PATTERN = re.compile(
     r"^[@+\-]\s*("
     r"[A-Za-zА-Яа-яЁё_][A-Za-zА-Яа-яЁё0-9_.]*\s*\("
@@ -19,7 +25,7 @@ _DDE_PATTERN = re.compile(
     r"|[A-Za-zА-Яа-яЁё0-9_]+!"
     r"|[A-Za-z]{1,3}[1-9]\d*\s*(?:[+\-*/^&=<>:]|$)"
     r"|\(\s*(?:[+\-=@A-Za-zА-Яа-яЁё_]|\d+\s*[+\-*/^&=<>])"
-    r"|\d+(?:[.,]\d+)?\s*[+*/^&=<>]"
+    r"|\d+(?:[.,]\d+)?\s*[+\-*/^&=<>]"
     r")",
     re.DOTALL,
 )
@@ -33,8 +39,9 @@ def sanitize_excel_value(value: object) -> object:
     - Illegal XML 1.0 control characters are stripped.
     - Strings starting with '=' or '@' or dangerous formula/DDE expressions
       starting with '+', '-' are prefixed with a single quote to force literal
-      interpretation in Excel. Normal phone numbers (+7...) and bullet lists
-      (- ...) are preserved as clean strings.
+      interpretation in Excel. Valid international phone numbers (+7...) and
+      plain text labels/bullets starting with '+' or '-' (without formula
+      operators, cell references, quotes, or function syntax) remain unescaped.
     """
     if value is None:
         return ""
@@ -47,6 +54,25 @@ def sanitize_excel_value(value: object) -> object:
         # Put the escape marker directly before the dangerous expression.
         # Keeping untrusted leading whitespace after it can be normalized away
         # by spreadsheet/CSV import flows before formula detection.
+        return "'" + stripped
+    if stripped.startswith("+"):
+        digit_count = sum(1 for ch in stripped if ch.isdigit())
+        if _SAFE_PHONE_RE.fullmatch(stripped) and digit_count >= 7 and not _DDE_PATTERN.search(stripped):
+            return text
+        if (
+            _SAFE_PLAIN_AFTER_SIGN_RE.fullmatch(stripped)
+            and not _FORMULA_META_CHARS_RE.search(stripped[1:])
+            and not _DDE_PATTERN.search(stripped)
+        ):
+            return text
+        return "'" + stripped
+    if stripped.startswith("-"):
+        if (
+            _SAFE_PLAIN_AFTER_SIGN_RE.fullmatch(stripped)
+            and not _FORMULA_META_CHARS_RE.search(stripped[1:])
+            and not _DDE_PATTERN.search(stripped)
+        ):
+            return text
         return "'" + stripped
     if _DDE_PATTERN.search(stripped):
         return "'" + stripped
@@ -130,13 +156,20 @@ class ExportService:
         for column, width in enumerate(widths, 1):
             sheet.column_dimensions[get_column_letter(column)].width = width
 
-        temp_path = destination.with_name(f".{destination.name}.tmp.xlsx")
+        fd, raw_temp = tempfile.mkstemp(
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp.xlsx",
+        )
+        os_close = __import__("os").close
+        os_close(fd)
+        temp_path = Path(raw_temp)
         try:
             workbook.save(temp_path)
             temp_path.replace(destination)
         except OSError as error:
-            temp_path.unlink(missing_ok=True)
             raise ExportError(f"Не удалось сохранить Excel-файл: {error}") from error
         finally:
+            temp_path.unlink(missing_ok=True)
             workbook.close()
         return ExportResult(destination, len(rows))

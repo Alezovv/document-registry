@@ -16,21 +16,40 @@ class BackgroundTaskCoordinator:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._active: set[str] = set()
+        self._preempt_requested: set[str] = set()
 
     def is_busy(self, *, exclude: str | None = None) -> bool:
         with self._lock:
             return any(name != exclude for name in self._active)
 
+    def request_preempt(self, name: str) -> bool:
+        """Ask an active background task to yield cooperatively."""
+        with self._lock:
+            if name in self._active:
+                self._preempt_requested.add(name)
+                return True
+            return False
+
+    def is_preempt_requested(self, name: str) -> bool:
+        with self._lock:
+            return name in self._preempt_requested
+
+    def clear_preempt(self, name: str) -> None:
+        with self._lock:
+            self._preempt_requested.discard(name)
+
     def try_start(self, name: str) -> bool:
         with self._lock:
             if self._active:
                 return False
+            self._preempt_requested.discard(name)
             self._active.add(name)
             return True
 
     def finish(self, name: str) -> None:
         with self._lock:
             self._active.discard(name)
+            self._preempt_requested.discard(name)
 
     def wait_start(
         self,

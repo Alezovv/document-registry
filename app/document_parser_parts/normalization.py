@@ -365,6 +365,13 @@ class NormalizationMixin:
         )
         return cls._date_from_parts(*match.groups()[:3]) if match else ""
 
+    @staticmethod
+    def _capitalize_hyphen_word(word: str) -> str:
+        return "-".join(
+            part[:1].upper() + part[1:].lower()
+            for part in str(word or "").split("-")
+        )
+
     @classmethod
     def _normalize_fio(cls, raw: str, *, target: bool = False) -> str:
         value = re.sub(r"(?i)^(?:гр\.?|гражданин(?:а|у)?|пациент(?:а|у)?|фио)\s+", "", raw or "")
@@ -373,25 +380,32 @@ class NormalizationMixin:
             return ""
 
         # Surname + initials, including OCR output without perfect spacing/dots.
-        # Search inside the value too: forms often contain a title before the FIO
-        # ("Начальнику ОП №8 Белкову В.Н.").
-        matches = list(re.finditer(r"([А-ЯЁа-яё-]{2,})\s+([А-ЯЁ])\.?\s*([А-ЯЁ])\.?", value))
+        # Require explicit delimiter (. or whitespace) after first initial and token boundary
+        # after second initial so ALL-CAPS words like "ИВАН ПЕТРОВИЧ" are never misread.
+        matches = list(
+            re.finditer(
+                r"(?<![А-ЯЁа-яё-])([А-ЯЁа-яё-]{2,})\s+([А-ЯЁ])(?:\.\s*|\s+)([А-ЯЁ])\.?(?![А-ЯЁа-яё])",
+                value,
+            )
+        )
         if matches:
             match = matches[-1]
-            surname = match.group(1).capitalize()
+            surname = cls._capitalize_hyphen_word(match.group(1))
             if target:
                 surname = cls._normalize_target_surname(surname)
             return f"{surname} {match.group(2).upper()}.{match.group(3).upper()}."
 
-        matches = list(re.finditer(
-            r"(?:([А-ЯЁ])\.\s*([А-ЯЁ])\.\s*([А-ЯЁа-яё-]{2,})|([А-ЯЁ])\.?\s+([А-ЯЁ])\.?\s*([А-ЯЁа-яё-]{2,}))",
-            value,
-        ))
+        matches = list(
+            re.finditer(
+                r"(?<![А-ЯЁа-яё])(?:([А-ЯЁ])\.\s*([А-ЯЁ])\.\s*([А-ЯЁа-яё-]{2,})|([А-ЯЁ])\s+([А-ЯЁ])\s+([А-ЯЁа-яё-]{2,}))(?![А-ЯЁа-яё-])",
+                value,
+            )
+        )
         if matches:
             match = matches[-1]
             groups = [g for g in match.groups() if g is not None]
             if len(groups) == 3:
-                surname = groups[2].capitalize()
+                surname = cls._capitalize_hyphen_word(groups[2])
                 if target:
                     surname = cls._normalize_target_surname(surname)
                 return f"{surname} {groups[0].upper()}.{groups[1].upper()}."
@@ -403,7 +417,7 @@ class NormalizationMixin:
             if len(parts) >= count:
                 candidate = parts[-count:]
                 if all(re.fullmatch(r"[А-ЯЁа-яё-]{2,}", part) for part in candidate):
-                    normalized = [part.capitalize() for part in candidate]
+                    normalized = [cls._capitalize_hyphen_word(part) for part in candidate]
                     if target:
                         if count == 3:
                             normalized = cls._normalize_target_full_fio(normalized)

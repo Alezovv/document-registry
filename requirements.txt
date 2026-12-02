@@ -1,6 +1,9 @@
 PySide6
 numpy
+opencv-python-headless
 PyMuPDF
-paddleocr
+pyclipper
+PyYAML
 onnxruntime
 openpyxl
+python-docx

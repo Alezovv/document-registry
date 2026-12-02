@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -45,6 +45,7 @@ class BackupResult:
     verified: bool = False
     verified_at: str = ""
     missing_document_count: int = 0
+    error: str = ""
 
 
 class BackupService:
@@ -111,30 +112,11 @@ class BackupService:
         with tempfile.TemporaryDirectory(prefix="registry_backup_") as temp_dir_name:
             temp_dir = Path(temp_dir_name)
             db_snapshot = temp_dir / "requests.db"
-            # Snapshot SQLite first, then collect documents/trash so any record
-            # committed into the DB snapshot already has its PDF on disk.
-            self._snapshot_database(db_snapshot)
-
-            document_paths = [entry.path for entry in self.documents.list_document_entries()]
-            trash_paths = (
-                [
-                    p
-                    for p in self.documents.trash_dir.rglob("*")
-                    if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".pdf"
-                ]
-                if self.documents.trash_dir.exists()
-                else []
+            mutation_lock = (
+                self.documents.mutation_lock()
+                if hasattr(self.documents, "mutation_lock")
+                else nullcontext()
             )
-            self._ensure_free_space(destination.parent, document_paths, trash_paths)
-
-            manifest = {
-                "format_version": BACKUP_FORMAT_VERSION,
-                "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                "document_count": len(document_paths),
-                "trash_count": len(trash_paths),
-                "documents_dir_name": "documents",
-            }
-
             # Use a unique temporary file in the destination directory. A fixed
             # ``.tmp`` name lets concurrent manual/automatic backups overwrite
             # each other's in-progress ZIP archives.
@@ -144,20 +126,45 @@ class BackupService:
             os.close(temp_fd)
             temp_zip = Path(temp_name)
             try:
-                with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-                    self._write_file_to_archive(
-                        archive, db_snapshot, "database/requests.db", should_cancel
+                # Hold the document storage mutation lock across DB snapshot,
+                # directory enumeration, and archive writes so concurrent
+                # delete/restore/update calls cannot move a file after DB backup.
+                with mutation_lock:
+                    self._snapshot_database(db_snapshot)
+                    document_paths = [entry.path for entry in self.documents.list_document_entries()]
+                    trash_paths = (
+                        [
+                            p
+                            for p in self.documents.trash_dir.rglob("*")
+                            if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".pdf"
+                        ]
+                        if self.documents.trash_dir.exists()
+                        else []
                     )
-                    archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-                    for path in document_paths:
+                    self._ensure_free_space(destination.parent, document_paths, trash_paths)
+
+                    manifest = {
+                        "format_version": BACKUP_FORMAT_VERSION,
+                        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "document_count": len(document_paths),
+                        "trash_count": len(trash_paths),
+                        "documents_dir_name": "documents",
+                    }
+
+                    with zipfile.ZipFile(temp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
                         self._write_file_to_archive(
-                            archive, path, f"documents/{path.name}", should_cancel
+                            archive, db_snapshot, "database/requests.db", should_cancel
                         )
-                    for path in trash_paths:
-                        relative = path.relative_to(self.documents.trash_dir)
-                        self._write_file_to_archive(
-                            archive, path, (Path("trash") / relative).as_posix(), should_cancel
-                        )
+                        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+                        for path in document_paths:
+                            self._write_file_to_archive(
+                                archive, path, f"documents/{path.name}", should_cancel
+                            )
+                        for path in trash_paths:
+                            relative = path.relative_to(self.documents.trash_dir)
+                            self._write_file_to_archive(
+                                archive, path, (Path("trash") / relative).as_posix(), should_cancel
+                            )
                 # Validate the temporary archive before replacing a previous
                 # backup. If cancellation or verification fails, the old backup
                 # remains untouched.
@@ -179,14 +186,17 @@ class BackupService:
             size_bytes = 0
         verified_at = str(verification.get("verified_at", ""))
         missing_document_count = int(verification.get("missing_document_count", 0) or 0)
+        verified_ok = bool(verification.get("ok", False)) and missing_document_count == 0
+        error_reason = str(verification.get("error", "") or "")
         result = BackupResult(
             destination,
             len(document_paths),
             len(trash_paths),
             size_bytes,
-            verified=True,
+            verified=verified_ok,
             verified_at=verified_at,
             missing_document_count=missing_document_count,
+            error=error_reason,
         )
         if update_health:
             self._write_health(result)
@@ -213,7 +223,13 @@ class BackupService:
                 if len(manifest_bytes) > max_manifest_bytes:
                     raise BackupError("Манифест резервной копии превышает допустимый размер.")
                 manifest = json.loads(manifest_bytes.decode("utf-8"))
-                if int(manifest.get("format_version", 0)) != BACKUP_FORMAT_VERSION:
+                if not isinstance(manifest, dict):
+                    raise BackupError("Манифест резервной копии имеет некорректный формат.")
+                try:
+                    format_version = int(manifest.get("format_version", 0))
+                except (TypeError, ValueError) as error:
+                    raise BackupError("Некорректная версия формата в манифесте резервной копии.") from error
+                if format_version != BACKUP_FORMAT_VERSION:
                     raise BackupError("Версия резервной копии не поддерживается.")
                 return manifest
         except BackupError:
@@ -279,6 +295,8 @@ class BackupService:
                         raise BackupError(f"Архив повреждён: {member.filename} ({crc_err})") from crc_err
 
                 files = [info.filename for info in members if not info.is_dir()]
+                with tempfile.TemporaryDirectory(prefix="registry_backup_paths_") as check_dir_name:
+                    validate_archive_member_paths(members, Path(check_dir_name), BackupError)
                 self._validate_archive_layout(members)
                 document_count = sum(1 for name in files if name.startswith("documents/"))
                 trash_count = sum(1 for name in files if name.startswith("trash/"))
@@ -331,13 +349,21 @@ class BackupService:
         except (OSError, zipfile.BadZipFile) as error:
             raise BackupError(f"Проверка резервной копии не выполнена: {error}") from error
 
+        missing_count = len(missing_documents)
+        error_reason = (
+            f"В резервной копии отсутствуют PDF-файлы для активных записей ({missing_count}): "
+            + ", ".join(missing_documents[:5])
+            if missing_count
+            else ""
+        )
         return {
-            "ok": True,
+            "ok": missing_count == 0,
             "verified_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "document_count": int(manifest.get("document_count", 0) or 0),
             "trash_count": int(manifest.get("trash_count", 0) or 0),
             "missing_documents": missing_documents,
-            "missing_document_count": len(missing_documents),
+            "missing_document_count": missing_count,
+            "error": error_reason,
         }
 
     def verification_info(self) -> dict[str, object]:
@@ -455,16 +481,25 @@ class BackupService:
             # swap/rollback sequence must run to completion to preserve a
             # consistent database + document set.
             self._check_cancelled(should_cancel)
+            db_swapped = False
+            docs_swapped = False
+            trash_swapped = False
             try:
                 self._replace_database(incoming_db)
+                db_swapped = True
                 self._replace_directory(extracted / "documents", self.documents.documents_dir)
+                docs_swapped = True
                 self._replace_directory(extracted / "trash", self.documents.trash_dir)
+                trash_swapped = True
                 self.documents.repair_stored_document_paths(preserve_runtime_spelling=False)
             except Exception as error:
                 try:
-                    self._replace_database(rollback_db)
-                    self._replace_directory(rollback_docs, self.documents.documents_dir)
-                    self._replace_directory(rollback_trash, self.documents.trash_dir)
+                    if db_swapped:
+                        self._replace_database(rollback_db)
+                    if docs_swapped:
+                        self._replace_directory(rollback_docs, self.documents.documents_dir)
+                    if trash_swapped:
+                        self._replace_directory(rollback_trash, self.documents.trash_dir)
                 except Exception as rollback_error:
                     raise BackupError(
                         f"Восстановление не удалось, а автоматический откат завершился ошибкой: {rollback_error}"
@@ -529,6 +564,7 @@ class BackupService:
             "document_count": int(result.document_count),
             "trash_count": int(result.trash_count),
             "missing_document_count": int(result.missing_document_count),
+            "error": str(result.error or ""),
         }
         temp: Path | None = None
         temp_fd: int | None = None

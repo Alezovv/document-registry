@@ -531,6 +531,24 @@ class OnnxRussianNerEngine(NerEngine):
         entities: list[NerEntity] = []
         total_tokens = 0
         inference_ms = 0.0
+        if not chunks:
+            self.last_metrics = {
+                "engine": self.name,
+                "active_engine": self.name,
+                "loaded": bool(self._loaded),
+                "model": self._model_path.name if self._model_path else "",
+                "load_ms": 0.0,
+                "inference_ms": 0.0,
+                "blocks": len(annotated),
+                "onnx_calls": 0,
+                "tokens": 0,
+                "entities": 0,
+                "min_confidence": self.min_confidence,
+                "rss_before_mb": rss_before,
+                "rss_after_mb": rss_before,
+                "rss_delta_mb": 0.0 if rss_before is not None else None,
+            }
+            return entities
         with self._run_lock:
             self._ensure_loaded()
             for chunk_text, spans, zone in chunks:

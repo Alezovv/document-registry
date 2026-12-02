@@ -213,7 +213,7 @@ class FieldExtractionMixin:
         # Electronic-signature boxes often contain the only machine-readable full
         # name of a judge/signer ("Владелец: Городилова Татьяна Олеговна").
         owner = re.search(
-            r"(?i)\b(?:владелец|сертификат\s+выдан)\s*[:\-]?\s*"
+            r"(?i:\b(?:владелец|сертификат\s+выдан)\s*[:\-]?\s*)"
             r"([А-ЯЁ][а-яё-]+\s+[А-ЯЁ][а-яё-]+\s+[А-ЯЁ][а-яё-]+)",
             footer,
         )
@@ -322,7 +322,7 @@ class FieldExtractionMixin:
             if search_text:
                 clean_search = re.sub(r"([а-яё])([А-ЯЁ])", r"\1 \2", search_text)
                 rep_match = re.search(
-                    r"(?i)\bв\s+лице\s+(?:представителя\s+)?([А-ЯЁ][а-яё-]+\s+[А-ЯЁ][а-яё-]+\s+[А-ЯЁ][а-яё-]+)\b",
+                    r"(?i:\bв\s+лице\s+(?:представителя\s+)?)([А-ЯЁ][а-яё-]+\s+[А-ЯЁ][а-яё-]+\s+[А-ЯЁ][а-яё-]+)\b",
                     clean_search,
                 )
                 if rep_match:

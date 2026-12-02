@@ -302,7 +302,7 @@ class DiagnosticsService:
                     backup_ok = bool(info.get("ok", True))
                     missing_in_zip = int(info.get("missing_document_count", 0) or 0)
                     backup_status_line = (
-                        f"OK ({backup_path.name}, документов: {info.get('document_count', 0)}"
+                        f"{'OK' if backup_ok else 'ОШИБКА'} ({backup_path.name}, документов: {info.get('document_count', 0)}"
                         + (f", без PDF в архиве: {missing_in_zip}" if missing_in_zip else "")
                         + ")"
                     )
@@ -595,7 +595,7 @@ class DiagnosticsService:
         ]
         for name, present in info["states"].items():
             lines.append(f"{name}_model_present={present}")
-        return "\n".join(lines) + "\n"
+        return self._sanitize_text("\n".join(lines) + "\n")
 
     def _paths_report(self) -> str:
         entries = {
@@ -617,7 +617,7 @@ class DiagnosticsService:
                 free = 0
             lines.append(f"{name}={display}")
             lines.append(f"{name}_free_bytes={free}")
-        return "\n".join(lines) + "\n"
+        return self._sanitize_text("\n".join(lines) + "\n")
 
     def _self_check_report(self) -> str:
         result = perform_self_check(self.paths, check_imports=False)
@@ -627,7 +627,7 @@ class DiagnosticsService:
             lines.append(f"{item.name}: {'OK' if item.ok else 'FAIL'} | {details}")
         db = self._database_info()
         lines.append(f"database: {'OK' if str(db['quick_check']).lower() == 'ok' else 'FAIL'} | quick_check={db['quick_check']}")
-        return "\n".join(lines) + "\n"
+        return self._sanitize_text("\n".join(lines) + "\n")
 
     def _update_history_report(self) -> str:
         rows = list(reversed(self.update_history(limit=300)))
@@ -641,7 +641,7 @@ class DiagnosticsService:
                     for key in ("timestamp", "version", "state", "stage", "progress", "message")
                 )
             )
-        return "\n".join(lines) + "\n"
+        return self._sanitize_text("\n".join(lines) + "\n")
 
     def _document_count(self) -> int:
         if self.document_service is not None:
@@ -672,18 +672,45 @@ class DiagnosticsService:
                 continue
             kept: list[str] = []
             include_trace = False
+            seen_trace_body = False
             for line in lines[-1500:]:
                 is_level = any(token in line for token in (" | WARNING | ", " | ERROR | ", " | CRITICAL | "))
-                is_trace = include_trace and (line.startswith(" ") or line.startswith("Traceback") or line.startswith("File "))
+                is_trace = include_trace and (
+                    line.startswith(
+                        (
+                            " ",
+                            "\t",
+                            "Traceback",
+                            "File ",
+                            "During handling of the above exception",
+                            "The above exception was the direct cause",
+                        )
+                    )
+                )
+                is_exception_tail = (
+                    include_trace
+                    and seen_trace_body
+                    and not is_level
+                    and bool(line.strip())
+                    and not is_trace
+                    and bool(re.match(r"^[A-Za-z_][A-Za-z0-9_.]*(?::|\s|$)", line.strip()))
+                )
                 if is_level:
                     include_trace = True
+                    seen_trace_body = False
                     kept.append(self._sanitize_text(line))
                 elif is_trace:
+                    seen_trace_body = True
                     kept.append(self._sanitize_text(line))
                 elif include_trace and not line.strip():
                     kept.append("")
+                elif is_exception_tail:
+                    kept.append(self._sanitize_text(line))
+                    include_trace = False
+                    seen_trace_body = False
                 else:
                     include_trace = False
+                    seen_trace_body = False
             if kept:
                 results.append((path, "\n".join(kept[-400:]) + "\n"))
         return results
@@ -701,11 +728,22 @@ class DiagnosticsService:
         text = str(value or "")
         text = re.sub(r"[\w.+-]+@[\w.-]+\.[A-Za-zА-Яа-я]{2,}", "<email>", text)
         text = re.sub(r"(?<!\d)(?:\+?7|8)[\s()\-]*\d{3}[\s()\-]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}(?!\d)", "<phone>", text)
-        text = re.sub(r"(?i)(?:[A-ZА-Я]:\\|/)[^\r\n]*?\.pdf\b", "<PDF>", text)
+        text = re.sub(r"(?i)\\\\[^\s\\]+\\[^\r\n\"'<>|]*?\.pdf\b", "<PDF>", text)
+        text = re.sub(r"(?i)(?:[A-ZА-Я]:\\|/)[^\r\n\"'<>|]*?\.pdf\b", "<PDF>", text)
+        text = re.sub(r"(?i)(?:[\wА-Яа-яЁё.\-()]+[\\/])*[\wА-Яа-яЁё.\-()]+\.pdf\b", "<PDF>", text)
+        try:
+            home_str = str(Path.home())
+            if home_str:
+                text = re.sub(re.escape(home_str), "%USERPROFILE%", text, flags=re.IGNORECASE)
+        except Exception:
+            pass
+        text = re.sub(r"(?i)[A-Z]:\\Users\\[^\\\r\n\s\"']+", "%USERPROFILE%", text)
+        text = re.sub(r"(?:/Users/|/home/)[^/\r\n\s\"']+", "%USERPROFILE%", text)
         text = re.sub(r"\b[А-ЯЁ][а-яё-]{2,}\s+[А-ЯЁ][а-яё-]{2,}\s+[А-ЯЁ][а-яё-]{2,}\b", "<ФИО>", text)
         text = re.sub(
             r"\b[А-ЯЁ][а-яё-]{2,}\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.(?=$|\s|[,;:])",
             "<ФИО>",
             text,
         )
+        text = re.sub(r"\b[А-ЯЁ]\.\s*[А-ЯЁ]\.\s*[А-ЯЁ][а-яё-]{2,}\b", "<ФИО>", text)
         return text

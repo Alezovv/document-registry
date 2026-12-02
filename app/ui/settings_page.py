@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
@@ -26,6 +27,11 @@ from app.update_config import UPDATE_DRIVE_FOLDER_URL
 from app.ui.date_controls import NoWheelComboBox
 from app.ui.styles import PRIMARY_COLOR, PRIMARY_HOVER
 from app.ui.widgets import create_card
+from app.watch_folder_classifier import (
+    DEFAULT_INCOMING_MARKERS,
+    DEFAULT_OUTGOING_PREFIXES,
+    normalize_rule_list,
+)
 
 
 class SettingsPage(QWidget):
@@ -43,6 +49,8 @@ class SettingsPage(QWidget):
     copy_info_requested = Signal()
     watch_folder_changed = Signal(str)
     watch_ignored_reset_requested = Signal()
+    watch_rules_changed = Signal(dict)
+    watch_baseline_requested = Signal()
     clear_ocr_cache_requested = Signal()
 
     def __init__(
@@ -58,6 +66,11 @@ class SettingsPage(QWidget):
         watch_folder_path: str | Path = "",
         watch_ignored_count: int = 0,
         parent=None,
+        *,
+        watch_outgoing_prefixes=None,
+        watch_incoming_markers=None,
+        watch_ambiguous_policy: str = "incoming",
+        watch_poll_interval_sec: int = 4,
     ):
         super().__init__(parent)
         self.request_service = request_service
@@ -68,6 +81,17 @@ class SettingsPage(QWidget):
         self.update_source_dir = str(update_source_dir or "").strip()
         self.watch_folder_path = str(watch_folder_path or "").strip()
         self._watch_ignored_count = max(0, int(watch_ignored_count or 0))
+        self._watch_outgoing_prefixes = list(
+            normalize_rule_list(watch_outgoing_prefixes, DEFAULT_OUTGOING_PREFIXES)
+        )
+        self._watch_incoming_markers = list(
+            normalize_rule_list(watch_incoming_markers, DEFAULT_INCOMING_MARKERS)
+        )
+        policy = str(watch_ambiguous_policy or "incoming").strip().lower()
+        self._watch_ambiguous_policy = (
+            policy if policy in {"manual", "ignore", "incoming"} else "incoming"
+        )
+        self._watch_poll_interval_sec = max(1, min(60, int(watch_poll_interval_sec or 4)))
         self._diagnostic_labels: dict[str, QLabel] = {}
         self._build_ui(Path(documents_dir), confirm_delete, self.update_source_dir)
 
@@ -167,6 +191,100 @@ class SettingsPage(QWidget):
         watch_row.addWidget(self.watch_clear_button)
         watch_row.addWidget(self.reset_watch_ignored_button)
         watch_layout.addLayout(watch_row)
+
+        simple_row = QHBoxLayout()
+        simple_row.setSpacing(8)
+        out_label = QLabel("Не обрабатывать автоматически файлы, начинающиеся с:")
+        out_label.setStyleSheet("color:#344054; font-size:12px; font-weight:600;")
+        self.watch_outgoing_prefixes_edit = QLineEdit(", ".join(self._watch_outgoing_prefixes))
+        self.watch_outgoing_prefixes_edit.setPlaceholderText("например: гуз кбсм")
+        self.watch_outgoing_prefixes_edit.setMinimumHeight(34)
+        simple_row.addWidget(out_label)
+        simple_row.addWidget(self.watch_outgoing_prefixes_edit, 1)
+        watch_layout.addLayout(simple_row)
+
+        rules_buttons = QHBoxLayout()
+        rules_buttons.setSpacing(10)
+        self.watch_apply_rules_button = QPushButton("Применить")
+        self.watch_apply_rules_button.setMinimumHeight(34)
+        self.watch_apply_rules_button.setStyleSheet(self._secondary_button_style())
+        self.watch_apply_rules_button.clicked.connect(
+            lambda: self.watch_rules_changed.emit(self.get_watch_rules_config())
+        )
+        self.watch_reset_rules_button = QPushButton("Сбросить по умолчанию")
+        self.watch_reset_rules_button.setMinimumHeight(34)
+        self.watch_reset_rules_button.setStyleSheet(self._secondary_button_style())
+        self.watch_reset_rules_button.clicked.connect(self._reset_watch_rules_defaults)
+        self.watch_baseline_button = QPushButton("Проверить папку / выбрать точку отсчёта")
+        self.watch_baseline_button.setMinimumHeight(34)
+        self.watch_baseline_button.setStyleSheet(self._secondary_button_style())
+        self.watch_baseline_button.clicked.connect(self.watch_baseline_requested.emit)
+        rules_buttons.addWidget(self.watch_apply_rules_button)
+        rules_buttons.addWidget(self.watch_reset_rules_button)
+        rules_buttons.addWidget(self.watch_baseline_button)
+        rules_buttons.addStretch()
+        watch_layout.addLayout(rules_buttons)
+
+        self.watch_advanced_toggle = QPushButton("▸ Дополнительные правила")
+        self.watch_advanced_toggle.setCheckable(True)
+        self.watch_advanced_toggle.setChecked(False)
+        self.watch_advanced_toggle.setStyleSheet(
+            "QPushButton { background:transparent; border:none; color:#475467; "
+            "font-size:12px; font-weight:650; text-align:left; padding:2px 0; } "
+            "QPushButton:hover { color:#1D4ED8; }"
+        )
+        self.watch_advanced_frame = QFrame()
+        self.watch_advanced_frame.setStyleSheet("QFrame { border:none; background:transparent; }")
+        adv_grid = QGridLayout(self.watch_advanced_frame)
+        adv_grid.setContentsMargins(0, 4, 0, 0)
+        adv_grid.setSpacing(8)
+        adv_grid.setColumnStretch(1, 1)
+
+        in_label = QLabel("Маркеры входящих:")
+        in_label.setStyleSheet("color:#344054; font-size:12px; font-weight:600;")
+        self.watch_incoming_markers_edit = QLineEdit(", ".join(self._watch_incoming_markers))
+        self.watch_incoming_markers_edit.setPlaceholderText(
+            "например: письмо запрос, запрос, заявление, жалоба, обращение"
+        )
+        self.watch_incoming_markers_edit.setMinimumHeight(34)
+
+        amb_label = QLabel("Остальные новые файлы:")
+        amb_label.setStyleSheet("color:#344054; font-size:12px; font-weight:600;")
+        self.watch_ambiguous_combo = NoWheelComboBox()
+        self.watch_ambiguous_combo.setMinimumHeight(34)
+        self.watch_ambiguous_combo.addItem("Считать входящими (авто-OCR)", "incoming")
+        self.watch_ambiguous_combo.addItem("Откладывать на ручной разбор", "manual")
+        self.watch_ambiguous_combo.addItem("Игнорировать", "ignore")
+        amb_idx = self.watch_ambiguous_combo.findData(self._watch_ambiguous_policy)
+        if amb_idx >= 0:
+            self.watch_ambiguous_combo.setCurrentIndex(amb_idx)
+
+        poll_label = QLabel("Интервал опроса:")
+        poll_label.setStyleSheet("color:#344054; font-size:12px; font-weight:600;")
+        self.watch_poll_spin = QSpinBox()
+        self.watch_poll_spin.setRange(1, 60)
+        self.watch_poll_spin.setSuffix(" сек")
+        self.watch_poll_spin.setMinimumHeight(34)
+        self.watch_poll_spin.setValue(self._watch_poll_interval_sec)
+
+        adv_grid.addWidget(in_label, 0, 0)
+        adv_grid.addWidget(self.watch_incoming_markers_edit, 0, 1, 1, 3)
+        adv_grid.addWidget(amb_label, 1, 0)
+        adv_grid.addWidget(self.watch_ambiguous_combo, 1, 1)
+        adv_grid.addWidget(poll_label, 1, 2)
+        adv_grid.addWidget(self.watch_poll_spin, 1, 3)
+        self.watch_advanced_frame.hide()
+
+        def _toggle_adv(checked: bool) -> None:
+            self.watch_advanced_frame.setVisible(checked)
+            self.watch_advanced_toggle.setText(
+                "▾ Дополнительные правила" if checked else "▸ Дополнительные правила"
+            )
+
+        self.watch_advanced_toggle.toggled.connect(_toggle_adv)
+        watch_layout.addWidget(self.watch_advanced_toggle)
+        watch_layout.addWidget(self.watch_advanced_frame)
+
         root.addWidget(watch_card)
         self.set_watch_ignored_count(self._watch_ignored_count)
 
@@ -518,14 +636,7 @@ class SettingsPage(QWidget):
             QPushButton:pressed {{ background-color:#1E40AF; }}
             """
         )
-        save.clicked.connect(
-            lambda: self.save_requested.emit(
-                self.documents_path.text().strip(),
-                self.confirm_delete.isChecked(),
-                str(self.performance_mode_combo.currentData() or "auto"),
-                self.update_source_path.text().strip(),
-            )
-        )
+        save.clicked.connect(self._emit_save_and_watch_rules)
         interface_layout.addWidget(interface_title)
         interface_layout.addWidget(self.confirm_delete)
         interface_layout.addWidget(save)
@@ -621,6 +732,78 @@ class SettingsPage(QWidget):
         self.reset_watch_ignored_button.setText(f"Сбросить скрытые ({n})")
         self.reset_watch_ignored_button.setVisible(n > 0)
 
+    def _emit_save_and_watch_rules(self):
+        self.watch_rules_changed.emit(self.get_watch_rules_config())
+        self.save_requested.emit(
+            self.documents_path.text().strip(),
+            self.confirm_delete.isChecked(),
+            str(self.performance_mode_combo.currentData() or "auto"),
+            self.update_source_path.text().strip(),
+        )
+
+    @staticmethod
+    def _split_rule_text(raw: str, defaults: tuple[str, ...]) -> list[str]:
+        parts = [chunk.strip() for chunk in str(raw or "").replace("\n", ",").split(",") if chunk.strip()]
+        return list(normalize_rule_list(parts, defaults))
+
+    def get_watch_rules_config(self) -> dict[str, object]:
+        out_prefixes = self._split_rule_text(
+            self.watch_outgoing_prefixes_edit.text(),
+            DEFAULT_OUTGOING_PREFIXES,
+        )
+        in_markers = self._split_rule_text(
+            self.watch_incoming_markers_edit.text(),
+            DEFAULT_INCOMING_MARKERS,
+        )
+        policy = str(self.watch_ambiguous_combo.currentData() or "incoming").strip().lower()
+        if policy not in {"manual", "ignore", "incoming"}:
+            policy = "incoming"
+        poll_sec = max(1, min(60, int(self.watch_poll_spin.value() or 4)))
+        return {
+            "outgoing_prefixes": out_prefixes,
+            "incoming_markers": in_markers,
+            "ambiguous_policy": policy,
+            "poll_interval_sec": poll_sec,
+        }
+
+    def set_watch_rules(
+        self,
+        *,
+        outgoing_prefixes=None,
+        incoming_markers=None,
+        ambiguous_policy: str | None = None,
+        poll_interval_sec: int | None = None,
+    ) -> None:
+        if outgoing_prefixes is not None:
+            vals = list(normalize_rule_list(outgoing_prefixes, DEFAULT_OUTGOING_PREFIXES))
+            self._watch_outgoing_prefixes = vals
+            self.watch_outgoing_prefixes_edit.setText(", ".join(vals))
+        if incoming_markers is not None:
+            vals = list(normalize_rule_list(incoming_markers, DEFAULT_INCOMING_MARKERS))
+            self._watch_incoming_markers = vals
+            self.watch_incoming_markers_edit.setText(", ".join(vals))
+        if ambiguous_policy is not None:
+            policy = str(ambiguous_policy or "incoming").strip().lower()
+            if policy not in {"manual", "ignore", "incoming"}:
+                policy = "incoming"
+            self._watch_ambiguous_policy = policy
+            idx = self.watch_ambiguous_combo.findData(policy)
+            if idx >= 0:
+                self.watch_ambiguous_combo.setCurrentIndex(idx)
+        if poll_interval_sec is not None:
+            sec = max(1, min(60, int(poll_interval_sec or 4)))
+            self._watch_poll_interval_sec = sec
+            self.watch_poll_spin.setValue(sec)
+
+    def _reset_watch_rules_defaults(self) -> None:
+        self.set_watch_rules(
+            outgoing_prefixes=list(DEFAULT_OUTGOING_PREFIXES),
+            incoming_markers=list(DEFAULT_INCOMING_MARKERS),
+            ambiguous_policy="incoming",
+            poll_interval_sec=4,
+        )
+        self.watch_rules_changed.emit(self.get_watch_rules_config())
+
     def set_values(
         self,
         documents_dir: str | Path,
@@ -629,6 +812,10 @@ class SettingsPage(QWidget):
         update_source_dir: str | Path | None = None,
         watch_folder_path: str | Path | None = None,
         watch_ignored_count: int | None = None,
+        watch_outgoing_prefixes=None,
+        watch_incoming_markers=None,
+        watch_ambiguous_policy: str | None = None,
+        watch_poll_interval_sec: int | None = None,
     ):
         path = str(absolute_without_resolving(documents_dir))
         self.documents_path.setText(path)
@@ -646,6 +833,18 @@ class SettingsPage(QWidget):
             self.watch_folder_edit.setToolTip(watch_val)
         if watch_ignored_count is not None:
             self.set_watch_ignored_count(watch_ignored_count)
+        if (
+            watch_outgoing_prefixes is not None
+            or watch_incoming_markers is not None
+            or watch_ambiguous_policy is not None
+            or watch_poll_interval_sec is not None
+        ):
+            self.set_watch_rules(
+                outgoing_prefixes=watch_outgoing_prefixes,
+                incoming_markers=watch_incoming_markers,
+                ambiguous_policy=watch_ambiguous_policy,
+                poll_interval_sec=watch_poll_interval_sec,
+            )
         if performance_mode is not None:
             self.performance_mode = normalize_performance_mode(performance_mode)
             index = self.performance_mode_combo.findData(self.performance_mode)

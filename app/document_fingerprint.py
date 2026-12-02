@@ -125,9 +125,14 @@ class DocumentFingerprintService:
             updated += 1
         return updated
 
-    def duplicate_groups(self, *, backfill: bool = True) -> list[DuplicateGroup]:
+    def duplicate_groups(
+        self,
+        *,
+        backfill: bool = False,
+        limit: int | None = None,
+    ) -> list[DuplicateGroup]:
         if backfill:
-            self.backfill_missing()
+            self.backfill_missing(limit=limit)
         groups: list[DuplicateGroup] = []
         for sha256, size_bytes, ids in self.database.get_duplicate_fingerprint_groups():
             requests = tuple(

@@ -180,12 +180,90 @@ class RegistryPage(QWidget):
             self.watch_folder_button.setToolTip("Новых PDF в папке сканера нет")
         self._apply_watch_folder_button_style(n)
 
-    def _apply_watch_folder_button_style(self, count: int) -> None:
+    def set_watch_folder_pipeline_state(
+        self,
+        *,
+        configured: bool,
+        drafts: int = 0,
+        queued: int = 0,
+        needs_review: int = 0,
+        outgoing: int = 0,
+        errors: int = 0,
+        paused: bool = False,
+    ) -> None:
+        if not configured:
+            self.watch_folder_button.setVisible(False)
+            self._apply_watch_folder_button_style(0, visual_state="disabled")
+            return
+        d = max(0, int(drafts or 0))
+        q = max(0, int(queued or 0))
+        r = max(0, int(needs_review or 0))
+        e = max(0, int(errors or 0))
+        self.watch_folder_button.setVisible(True)
+        self.watch_folder_button.setEnabled(True)
+
+        if d > 0:
+            text = f"Из папки ({d})"
+            tip = f"Готово к рассмотрению: {d}"
+            if q > 0:
+                tip += f" · в очереди: {q}"
+            if r > 0:
+                tip += f" · требуют решения: {r}"
+            if e > 0:
+                tip += f" · ошибок: {e}"
+            visual_state = "pending"
+        elif q > 0 and not paused:
+            text = "Из папки (обработка…)"
+            tip = f"Фоновая обработка новых файлов (в очереди: {q})…"
+            if r > 0:
+                tip += f" · требуют решения: {r}"
+            if e > 0:
+                tip += f" · ошибок: {e}"
+            visual_state = "configured"
+        elif q > 0 and paused:
+            text = f"Из папки (пауза: {q})"
+            tip = f"Обработка остановлена · в очереди: {q}"
+            if r > 0:
+                tip += f" · требуют решения: {r}"
+            if e > 0:
+                tip += f" · ошибок: {e}"
+            visual_state = "configured"
+        elif e > 0:
+            text = f"Из папки (ошибка: {e})"
+            tip = (
+                f"Ошибок фонового OCR: {e}. "
+                "Нажмите, чтобы открыть очередь, посмотреть причину и повторить OCR."
+            )
+            visual_state = "error"
+        elif r > 0:
+            text = f"Из папки (решение: {r})"
+            tip = f"Ожидают ручного решения: {r}. Нажмите, чтобы открыть очередь."
+            visual_state = "pending"
+        else:
+            text = "Из папки"
+            tip = "Очередь из папки пуста (нажмите для управления)"
+            visual_state = "configured"
+
+        self.watch_folder_button.setText(text)
+        self.watch_folder_button.setToolTip(tip)
+        self._apply_watch_folder_button_style(d, visual_state=visual_state)
+        self.watch_folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def _apply_watch_folder_button_style(
+        self,
+        count: int,
+        *,
+        visual_state: str | None = None,
+    ) -> None:
         self.watch_folder_button.setProperty("hasPending", count > 0)
-        self.watch_folder_button.setCursor(
-            Qt.CursorShape.PointingHandCursor if count > 0 else Qt.CursorShape.ArrowCursor
-        )
-        if count > 0:
+        state = visual_state or ("pending" if count > 0 else "configured")
+        self.watch_folder_button.setProperty("watchVisualState", state)
+        if state == "disabled":
+            self.watch_folder_button.setCursor(Qt.CursorShape.ArrowCursor)
+        else:
+            self.watch_folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        if state == "pending":
             self.watch_folder_button.setStyleSheet(
                 """
                 QPushButton {
@@ -200,12 +278,36 @@ class RegistryPage(QWidget):
                 }
                 """
             )
+        elif state == "error":
+            self.watch_folder_button.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: #FEF2F2; color: #B42318; border: 1px solid #FCA5A5;
+                    border-radius: 9px; padding: 8px 14px; font-size: 13px; font-weight: 700;
+                }
+                QPushButton:hover {
+                    background-color: #FEE2E2; border-color: #EF4444; color: #991B1B;
+                }
+                QPushButton:pressed {
+                    background-color: #FECACA; border-color: #DC2626;
+                }
+                """
+            )
         else:
             self.watch_folder_button.setStyleSheet(
                 """
                 QPushButton {
-                    background-color: #F8FAFC; color: #94A3B8; border: 1px solid #E2E8F0;
+                    background: #FFFFFF; color: #334155; border: 1px solid #CBD5E1;
                     border-radius: 9px; padding: 8px 14px; font-size: 13px; font-weight: 600;
+                }
+                QPushButton:hover {
+                    background: #F8FAFC; border-color: #94A3B8; color: #1D4ED8;
+                }
+                QPushButton:pressed {
+                    background: #F1F5F9; border-color: #64748B;
+                }
+                QPushButton:disabled {
+                    background-color: #F8FAFC; color: #94A3B8; border: 1px solid #E2E8F0;
                 }
                 """
             )

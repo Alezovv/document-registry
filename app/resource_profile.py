@@ -248,7 +248,7 @@ def detect_resource_profile(performance_mode: str = "auto") -> ResourceProfile:
 def load_performance_mode(settings_file: str | Path) -> str:
     """Read only the lightweight performance-mode setting before heavy imports."""
     try:
-        payload = json.loads(Path(settings_file).read_text(encoding="utf-8"))
+        payload = json.loads(Path(settings_file).read_text(encoding="utf-8-sig"))
         if isinstance(payload, dict):
             return normalize_performance_mode(payload.get("performance_mode"))
     except (OSError, json.JSONDecodeError, TypeError):

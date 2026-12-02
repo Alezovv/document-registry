@@ -1216,6 +1216,16 @@ class Database:
         snapshot_extra: dict[str, Any] | None = None,
     ):
         with self._get_connection() as conn:
+            self._update_request_conn(conn, request, action=action, snapshot_extra=snapshot_extra)
+
+    def _update_request_conn(
+        self,
+        conn: sqlite3.Connection,
+        request: Request,
+        *,
+        action: str = "update",
+        snapshot_extra: dict[str, Any] | None = None,
+    ) -> None:
             row = conn.execute(
                 "SELECT * FROM requests WHERE id = ?", (request.id,)
             ).fetchone()
@@ -1528,17 +1538,18 @@ class Database:
                                 )
             return True
 
-        self.update_request(
-            restored_request,
-            action="restore",
-            snapshot_extra=snapshot_extra,
-        )
-        # If the request still exists, the snapshot may still represent a prior
-        # delete/restore cycle. Reapply saved memberships only for extant cases.
         meta_data = snapshot_data.get("_parser_metadata")
         search_data = snapshot_data.get("_search_content")
         case_ids = snapshot_data.get("_case_ids", [])
         with self._get_connection() as conn:
+            self._update_request_conn(
+                conn,
+                restored_request,
+                action="restore",
+                snapshot_extra=snapshot_extra,
+            )
+            # If the request still exists, the snapshot may still represent a prior
+            # delete/restore cycle. Reapply saved metadata/OCR/memberships atomically.
             if isinstance(meta_data, dict) and "parser_version" in meta_data:
                 try:
                     conn.execute(
@@ -1948,6 +1959,19 @@ class Database:
                         existing.add(val)
         return existing
 
+    def get_all_document_sha256_set(self) -> set[str]:
+        """Return all non-empty stored request SHA-256 digests without schema changes."""
+        existing: set[str] = set()
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT source_sha256 FROM requests WHERE TRIM(COALESCE(source_sha256, '')) != ''"
+            ).fetchall()
+            for row in rows:
+                val = str(row["source_sha256"] if isinstance(row, sqlite3.Row) else row[0] or "").strip().lower()
+                if val:
+                    existing.add(val)
+        return existing
+
     def get_requests_missing_fingerprint(self, *, limit: int | None = None) -> list[Request]:
         sql = (
             "SELECT * FROM requests WHERE source_document IS NOT NULL AND source_document != '' "
@@ -2260,6 +2284,59 @@ class Database:
 
             rows = conn.execute(query, params).fetchall()
             return [self._row_to_request(row) for row in rows]
+
+    def find_open_requests_for_watch_match(
+        self,
+        queries: str | Iterable[str],
+        *,
+        limit: int = 30,
+    ) -> list[Request]:
+        """Find open incoming requests matching surname, recipient or arbitrary text."""
+        raw_terms = [queries] if isinstance(queries, str) else list(queries or ())
+        terms: list[str] = []
+        seen: set[str] = set()
+        for raw in raw_terms:
+            cleaned = str(raw or "").strip()
+            if len(cleaned) < 2:
+                continue
+            for variant in (cleaned, cleaned.replace("ё", "е").replace("Ё", "Е")):
+                low = variant.casefold()
+                if low not in seen:
+                    seen.add(low)
+                    terms.append(variant)
+        if not terms:
+            return []
+
+        safe_limit = max(1, min(int(limit), 100))
+        term_clauses: list[str] = []
+        params: list[Any] = []
+        searchable_cols = (
+            "from_person",
+            "from_department",
+            "from_position",
+            "to_person",
+            "request_subject",
+            "note",
+        )
+        for term in terms[:8]:
+            col_checks = " OR ".join(
+                f"INSTR(CASEFOLD(COALESCE({col}, '')), CASEFOLD(?)) > 0"
+                for col in searchable_cols
+            )
+            term_clauses.append(f"({col_checks})")
+            params.extend([term] * len(searchable_cols))
+
+        where_terms = " OR ".join(term_clauses)
+        params.append(safe_limit)
+        sql = (
+            "SELECT * FROM requests "
+            "WHERE status NOT IN ('Исполнен', 'Отклонен', 'Отклонён') "
+            f"AND ({where_terms}) "
+            "ORDER BY is_pinned DESC, id DESC LIMIT ?"
+        )
+        with self._get_connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_request(row) for row in rows]
 
     @staticmethod
     def _row_to_note(row) -> dict[str, Any]:

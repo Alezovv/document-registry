@@ -119,8 +119,6 @@ def _call_engine_predict(
 
 class OCR:
     _call_engine_predict = staticmethod(_call_engine_predict)
-    # Ищем текст только на 1-й странице, это ускоряет работу в разы
-    MAX_PAGES = 1
 
     # Снижен DPI: матрица меньше, CPU обрабатывает картинку в 1.5 раза быстрее
     DEFAULT_DPI = 150
@@ -196,6 +194,7 @@ class OCR:
         if not economy_policy:
             return True
         try:
+            from app.memory_governor import ECONOMY_BLOCK_OCR_BYTES
             from app.memory_metrics import process_memory_info, system_memory_status, trim_process_working_set
             proc = process_memory_info()
             _total, avail = system_memory_status()
@@ -204,11 +203,18 @@ class OCR:
             ):
                 gc.collect()
                 trim_process_working_set()
+                proc = process_memory_info()
                 _total, avail = system_memory_status()
-                if avail and avail < 420 * 1024 * 1024:
+                if (proc.current_bytes and proc.current_bytes >= ECONOMY_BLOCK_OCR_BYTES) or (
+                    avail and avail < 420 * 1024 * 1024
+                ):
                     return False
-        except Exception:
-            pass
+        except Exception as err:
+            logger.warning(
+                "Сбой проверки памяти в экономном режиме; тяжёлый повтор OCR отклонён: %s",
+                err,
+            )
+            return False
         return True
 
     @classmethod
@@ -685,7 +691,11 @@ class OCR:
         candidate_native_text = ""
         candidate_native_blocks: list[dict[str, Any]] = []
 
-        if native_usable:
+        if native_usable and signature_only:
+            if len(native_text) >= 16 and self._has_signer_on_page(native_text):
+                return PageExtractResult(native_text, native_blocks, None)
+
+        if native_usable and not signature_only:
             is_native_sufficient = False
             native_reason = "threshold"
             native_regions: list[dict[str, Any]] = []
@@ -814,7 +824,8 @@ class OCR:
                         return PageExtractResult(hybrid_text, hybrid_blocks, hybrid_preparsed)
 
         # Speed-up 3: When inspecting a subsequent page solely for a missing signature,
-        # render the bottom 55% first; fall back to full page only if empty/missing.
+        # render the bottom 55% first; fall back to a single default-DPI full-page OCR
+        # without full-page metadata checks or heavy high-DPI retries.
         if signature_only:
             sig_text, sig_blocks = self._ocr_page(
                 page, dpi=self.default_dpi, page_index=page_index, y_start_ratio=0.45, should_cancel=should_cancel
@@ -822,6 +833,13 @@ class OCR:
             sig_text = self._clean_text(self._normalize_ocr_text(sig_text))
             if len(sig_text) >= 16 and self._has_signer_on_page(sig_text):
                 return PageExtractResult(sig_text, sig_blocks, None)
+            full_text, full_blocks = self._ocr_page(
+                page, dpi=self.default_dpi, page_index=page_index, should_cancel=should_cancel
+            )
+            full_text = self._clean_text(self._normalize_ocr_text(full_text))
+            if not full_text and native_usable:
+                return PageExtractResult(native_text, native_blocks, None)
+            return PageExtractResult(full_text, full_blocks, None)
 
         # 2. Full-page OCR when native text layer is absent or poor quality.
         text, blocks = self._ocr_page(page, dpi=self.default_dpi, page_index=page_index, should_cancel=should_cancel)
@@ -874,6 +892,7 @@ class OCR:
         # 3. Targeted Zonal Retry: when Pass 1 is not sufficient, re-OCR only the missing regions at 200 DPI
         re_check = None
         upper_zonal_retried = False
+        merged_accepted = False
         if not is_sufficient and suggested_regions and self.retry_dpi > self.default_dpi and allow_heavy_retry:
             merged_blocks = list(best_blocks)
             for region in suggested_regions:
@@ -916,6 +935,7 @@ class OCR:
                     pass
 
             if zonal_sufficient or merged_score >= best_score:
+                merged_accepted = True
                 best_text, best_blocks = merged_text, merged_blocks
                 best_score = max(best_score, merged_score)
                 if zonal_sufficient:
@@ -946,7 +966,7 @@ class OCR:
 
         skip_heavy_retry = False
         if needs_retry:
-            active_check = re_check if (re_check is not None) else check_res
+            active_check = re_check if (merged_accepted and re_check is not None) else check_res
             curr_quality = self._quality_score(best_text)
             curr_conf = self._average_confidence(best_blocks)
             skip_heavy, skip_reason, prep_from_check = self._should_skip_heavy_number_retry(
@@ -956,7 +976,7 @@ class OCR:
                 quality=curr_quality,
                 confidence=curr_conf,
             )
-            if not skip_heavy and upper_zonal_retried and re_check is not None:
+            if not skip_heavy and merged_accepted and upper_zonal_retried and re_check is not None:
                 skip_heavy, skip_reason, prep_from_check = self._should_skip_heavy_after_upper_zonal_retry(
                     re_check,
                     best_text,
@@ -1185,11 +1205,11 @@ class OCR:
             image = self._enhance_image_for_retry(image, keep_grayscale=True)
 
         if image.ndim == 2:
-            import cv2
-            predict_input = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+            import numpy as np
+            predict_input = np.ascontiguousarray(np.repeat(image[:, :, None], 3, axis=2))
         elif image.ndim == 3 and image.shape[2] == 1:
-            import cv2
-            predict_input = cv2.cvtColor(image[:, :, 0], cv2.COLOR_GRAY2BGR)
+            import numpy as np
+            predict_input = np.ascontiguousarray(np.repeat(image, 3, axis=2))
         else:
             predict_input = image
 
@@ -1245,7 +1265,7 @@ class OCR:
 
             remapped_blocks.append({
                 "text": b.get("text", ""),
-                "confidence": float(b.get("confidence", 0.85) or 0.85),
+                "confidence": 0.85 if b.get("confidence") is None else float(b.get("confidence")),
                 "x1": gx1,
                 "y1": gy1,
                 "x2": gx2,
@@ -1378,11 +1398,11 @@ class OCR:
 
             # Convert 1-channel grayscale to 3-channel BGR once right before ONNX inference
             if ocr_image.ndim == 2:
-                import cv2
-                predict_input = cv2.cvtColor(ocr_image, cv2.COLOR_GRAY2BGR)
+                import numpy as np
+                predict_input = np.ascontiguousarray(np.repeat(ocr_image[:, :, None], 3, axis=2))
             elif ocr_image.ndim == 3 and ocr_image.shape[2] == 1:
-                import cv2
-                predict_input = cv2.cvtColor(ocr_image[:, :, 0], cv2.COLOR_GRAY2BGR)
+                import numpy as np
+                predict_input = np.ascontiguousarray(np.repeat(ocr_image, 3, axis=2))
             else:
                 predict_input = ocr_image
 
@@ -1681,7 +1701,6 @@ class OCR:
 
     @staticmethod
     def _pixmap_to_numpy(pixmap, *, keep_grayscale: bool = False, copy: bool = False):
-        import cv2
         import numpy as np
 
         samples = getattr(pixmap, "samples_mv", None)
@@ -1691,7 +1710,7 @@ class OCR:
         if pixmap.n == 1:
             image = image.reshape(pixmap.height, pixmap.width)
             if not keep_grayscale:
-                return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+                return np.ascontiguousarray(np.repeat(image[:, :, None], 3, axis=2))
             return np.array(image, copy=True) if copy else image
         image = image.reshape(pixmap.height, pixmap.width, pixmap.n)
         if pixmap.n == 4:
@@ -1715,11 +1734,9 @@ class OCR:
         sample = gray[::2, ::2] if gray.shape[0] >= 300 and gray.shape[1] >= 300 else gray
         low, high = np.percentile(sample, (2.0, 98.0))
         if high - low >= 18:
-            import cv2
-
             lut_inputs = np.arange(256, dtype=np.float32)
             lut = np.clip((lut_inputs - float(low)) * (255.0 / float(high - low)), 0, 255).astype(np.uint8)
-            gray = cv2.LUT(gray, lut)
+            gray = lut[gray]
 
         if float(gray.mean()) < 105.0:
             gray = 255 - gray

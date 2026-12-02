@@ -26,6 +26,10 @@ class SearchIndexController(QObject):
         self._startup_timer.setSingleShot(True)
         self._startup_timer.setInterval(9000)
         self._startup_timer.timeout.connect(self.start)
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.setInterval(60000)
+        self._retry_timer.timeout.connect(self.start)
         self._startup_timer.start()
 
     def start(self):
@@ -47,14 +51,15 @@ class SearchIndexController(QObject):
         self.worker = None
         if not self._stopped and inspected < 0:
             # Economy mode postpones maintenance while OCR/backup is active.
-            QTimer.singleShot(60000, self.start)
+            self._retry_timer.start()
 
     def shutdown(self):
         self._stopped = True
-        try:
-            self._startup_timer.stop()
-        except Exception:
-            pass
+        for timer in (self._startup_timer, self._retry_timer):
+            try:
+                timer.stop()
+            except Exception:
+                pass
         worker = self.worker
         if worker is not None and worker.isRunning():
             worker.requestInterruption()

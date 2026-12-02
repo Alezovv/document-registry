@@ -56,7 +56,8 @@ LEGACY_PENDING_UPDATER_RELATIVE_PATH = Path("updater") / "DocumentRegistryUpdate
 UPDATER_PACKAGE_MEMBER = "payload/updater/DocumentRegistryUpdater.exe"
 LEGACY_UPDATER_PACKAGE_MEMBER = "payload/updater/DocumentRegistryUpdater.next.exe"
 MAX_BOOTSTRAP_UPDATER_BYTES = 128 * 1024 * 1024
-_VERSION_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z._-]+)?\s*$")
+_VERSION_RE = re.compile(r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z._-]+))?\s*$")
+_PRERELEASE_IDENT_RE = re.compile(r"^[0-9A-Za-z-]+$")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DRIVE_FILE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,}$")
 _USER_AGENT = f"DocumentRegistry/{__version__}"
@@ -131,19 +132,47 @@ class _DownloadFormParser(HTMLParser):
             self.in_download_form = False
 
 
-def parse_version(value: str) -> tuple[int, int, int]:
+SemVerKey = tuple[int, int, int, int, tuple[tuple[int, int, str], ...]]
+
+
+def parse_version_key(value: str) -> SemVerKey:
+    """Parse version string into a SemVer 2.0.0 comparison key.
+
+    Build metadata (+...) is validated structurally but ignored when comparing
+    precedence. Stable releases sort after any prerelease for the same X.Y.Z.
+    """
     match = _VERSION_RE.match(str(value or ""))
     if not match:
         raise ValueError(f"Некорректная версия: {value!r}")
-    return tuple(int(part) for part in match.groups())
+    major = int(match.group(1))
+    minor = int(match.group(2))
+    patch = int(match.group(3))
+    pre_raw = match.group(4)
+    if pre_raw is None:
+        return (major, minor, patch, 1, ())
+    parts = pre_raw.split(".")
+    parsed_pre: list[tuple[int, int, str]] = []
+    for ident in parts:
+        if not ident or not _PRERELEASE_IDENT_RE.fullmatch(ident):
+            raise ValueError(f"Некорректная версия: {value!r}")
+        if ident.isdigit():
+            parsed_pre.append((0, int(ident), ""))
+        else:
+            parsed_pre.append((1, 0, ident))
+    return (major, minor, patch, 0, tuple(parsed_pre))
+
+
+def parse_version(value: str) -> tuple[int, int, int]:
+    key = parse_version_key(value)
+    return (key[0], key[1], key[2])
 
 
 def is_newer_version(candidate: str, current: str) -> bool:
-    return parse_version(candidate) > parse_version(current)
+    return parse_version_key(candidate) > parse_version_key(current)
 
 
 def is_older_version(candidate: str, current: str) -> bool:
-    return parse_version(candidate) < parse_version(current)
+    return parse_version_key(candidate) < parse_version_key(current)
 
 
 def sha256_file(path: str | Path, *, chunk_size: int = 1024 * 1024) -> str:
@@ -296,31 +325,31 @@ class UpdateService:
         """Return older versions available for rollback, sorted newest first."""
         parse_version(current_version)
         source_text = str(source_dir or "").strip()
-        by_version: dict[tuple[int, int, int], UpdateInfo] = {}
+        by_version: dict[SemVerKey, UpdateInfo] = {}
         manifest_error: Exception | None = None
 
         if source_text:
             local_source = Path(source_text).expanduser()
             try:
                 for item in self._list_local_manifest_versions(local_source, current_version, direction="older"):
-                    by_version[parse_version(item.version)] = item
+                    by_version[parse_version_key(item.version)] = item
             except UpdateError as error:
                 manifest_error = error
             for item in self._discover_local_packages_in_dir(local_source, current_version):
-                key = parse_version(item.version)
+                key = parse_version_key(item.version)
                 if key not in by_version:
                     by_version[key] = item
         else:
             try:
                 for item in self._list_drive_manifest_versions(current_version, direction="older"):
-                    by_version[parse_version(item.version)] = item
+                    by_version[parse_version_key(item.version)] = item
             except UpdateError as error:
                 manifest_error = error
 
         # Also check locally cached packages in data/updates and backups/updates
         for cache_dir in (self.download_dir, self._backups_root / "updates"):
             for item in self._discover_local_packages_in_dir(cache_dir, current_version):
-                key = parse_version(item.version)
+                key = parse_version_key(item.version)
                 if key in by_version:
                     existing = by_version[key]
                     if existing.package_path is None and item.package_path is not None and item.sha256.lower() == existing.sha256.lower():
@@ -731,11 +760,11 @@ class UpdateService:
             except ValueError as error:
                 raise UpdateError(str(error)) from error
 
-        by_ver: dict[tuple[int, int, int], tuple[str, str, str, str, int, int, str]] = {}
+        by_ver: dict[SemVerKey, tuple[str, str, str, str, int, int, str]] = {}
         for idx, item in enumerate(raw_entries):
             version_str = str(item.get("version") or "").strip()
             try:
-                ver_tuple = parse_version(version_str)
+                ver_tuple = parse_version_key(version_str)
             except ValueError as error:
                 if idx == 0:
                     raise UpdateError(str(error)) from error
@@ -1420,7 +1449,12 @@ class UpdateService:
         current_version: str | None = None,
         pre_saved_backup: SavedDatabaseBackup | None = None,
     ) -> subprocess.Popen:
-        install_root = self.paths.executable_dir
+        install_root = Path(self.paths.executable_dir)
+        runtime_root = Path(getattr(self.paths, "runtime", None) or install_root)
+        separate_runtime = (
+            os.path.normcase(os.path.abspath(os.fspath(runtime_root)))
+            != os.path.normcase(os.path.abspath(os.fspath(install_root)))
+        )
 
         if not getattr(sys, "frozen", False):
             raise UpdateError("Установка обновления доступна только в собранной версии программы.")
@@ -1466,6 +1500,8 @@ class UpdateService:
         ]
         if rollback:
             command.append("--rollback")
+        if separate_runtime:
+            command.extend(["--runtime-dir", str(runtime_root)])
         # A stale terminal status from the previous update must not satisfy the
         # visibility handshake for this new installer process. Durable history is
         # stored separately, so removing this one-shot status file is safe.
@@ -1473,8 +1509,12 @@ class UpdateService:
             (self.paths.data / "update_status.json").unlink(missing_ok=True)
         except OSError:
             logger.debug("Не удалось очистить предыдущий update_status.json", exc_info=True)
+        popen_env = None
+        if separate_runtime:
+            popen_env = os.environ.copy()
+            popen_env["DOCUMENT_REGISTRY_HOME"] = str(runtime_root)
         try:
-            return subprocess.Popen(command, cwd=updater.parent)
+            return subprocess.Popen(command, cwd=updater.parent, env=popen_env)
         except OSError as error:
             raise UpdateError(f"Не удалось запустить модуль обновления: {error}") from error
 

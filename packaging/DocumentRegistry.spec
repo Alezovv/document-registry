@@ -112,6 +112,8 @@ main_hiddenimports = [
     "yaml",
     "openpyxl",
     "PySide6.QtSvg",
+    "PySide6.QtPdf",
+    "PySide6.QtPdfWidgets",
     "app.onnx_ocr_engine",
 ]
 if (ROOT / "app" / "update_config_local.py").is_file():

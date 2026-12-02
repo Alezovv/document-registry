@@ -13,9 +13,15 @@ from app.portable_paths import (
     encode_runtime_path,
 )
 from app.resource_profile import normalize_performance_mode
+from app.watch_folder_classifier import (
+    DEFAULT_INCOMING_MARKERS,
+    DEFAULT_OUTGOING_PREFIXES,
+    normalize_rule_list,
+)
 
 logger = logging.getLogger(__name__)
 VALID_PAGES = {"registry", "documents", "notes", "history", "settings", "shahmatka"}
+VALID_AMBIGUOUS_POLICIES = {"manual", "ignore", "incoming"}
 
 
 @dataclass(slots=True)
@@ -27,6 +33,15 @@ class AppSettings:
     update_source_dir: str = ""
     watch_folder_path: str = ""
     watch_folder_ignored_hashes: list[str] = field(default_factory=list)
+    watch_folder_outgoing_prefixes: list[str] = field(
+        default_factory=lambda: list(DEFAULT_OUTGOING_PREFIXES)
+    )
+    watch_folder_incoming_markers: list[str] = field(
+        default_factory=lambda: list(DEFAULT_INCOMING_MARKERS)
+    )
+    watch_folder_ambiguous_policy: str = "incoming"
+    watch_folder_poll_interval_sec: int = 4
+    watch_folder_paused: bool = False
 
 
 class SettingsService:
@@ -85,7 +100,7 @@ class SettingsService:
             return defaults
 
         try:
-            with self.settings_file.open("r", encoding="utf-8") as file:
+            with self.settings_file.open("r", encoding="utf-8-sig") as file:
                 raw = json.load(file)
         except (OSError, json.JSONDecodeError) as error:
             logger.warning("Не удалось прочитать настройки, используются значения по умолчанию: %s", error)
@@ -95,7 +110,8 @@ class SettingsService:
             logger.warning("Некорректный формат settings.json, используются значения по умолчанию")
             return defaults
 
-        documents_path = self._repair_legacy_documents_path(self._decode_path(raw.get("documents_dir")))
+        decoded_documents_path = self._decode_path(raw.get("documents_dir"))
+        documents_path = self._repair_legacy_documents_path(decoded_documents_path)
         confirm_delete = bool(raw.get("confirm_delete", defaults.confirm_delete))
         last_page = str(raw.get("last_page") or defaults.last_page)
         if last_page not in VALID_PAGES:
@@ -103,10 +119,27 @@ class SettingsService:
         performance_mode = normalize_performance_mode(raw.get("performance_mode"))
         update_source_dir = str(raw.get("update_source_dir") or "").strip()
         raw_watch = str(raw.get("watch_folder_path") or "").strip()
-        watch_folder_path = str(self._decode_path(raw_watch)) if raw_watch else ""
+        decoded_watch = decode_runtime_path(raw_watch, self.runtime_root) if raw_watch else None
+        watch_folder_path = str(decoded_watch) if decoded_watch is not None else ""
         watch_folder_ignored_hashes = self._normalize_hash_list(
             raw.get("watch_folder_ignored_hashes")
         )
+        watch_folder_outgoing_prefixes = normalize_rule_list(
+            raw.get("watch_folder_outgoing_prefixes") if isinstance(raw.get("watch_folder_outgoing_prefixes"), list) else None,
+            DEFAULT_OUTGOING_PREFIXES,
+        )
+        watch_folder_incoming_markers = normalize_rule_list(
+            raw.get("watch_folder_incoming_markers") if isinstance(raw.get("watch_folder_incoming_markers"), list) else None,
+            DEFAULT_INCOMING_MARKERS,
+        )
+        ambiguous_policy = str(raw.get("watch_folder_ambiguous_policy") or "incoming").strip().lower()
+        if ambiguous_policy not in VALID_AMBIGUOUS_POLICIES:
+            ambiguous_policy = "incoming"
+        try:
+            poll_interval = max(1, min(60, int(raw.get("watch_folder_poll_interval_sec") or 4)))
+        except (TypeError, ValueError):
+            poll_interval = 4
+        watch_paused = bool(raw.get("watch_folder_paused", False))
         settings = AppSettings(
             documents_dir=str(documents_path),
             confirm_delete=confirm_delete,
@@ -115,10 +148,21 @@ class SettingsService:
             update_source_dir=update_source_dir,
             watch_folder_path=watch_folder_path,
             watch_folder_ignored_hashes=watch_folder_ignored_hashes,
+            watch_folder_outgoing_prefixes=watch_folder_outgoing_prefixes,
+            watch_folder_incoming_markers=watch_folder_incoming_markers,
+            watch_folder_ambiguous_policy=ambiguous_policy,
+            watch_folder_poll_interval_sec=poll_interval,
+            watch_folder_paused=watch_paused,
         )
 
-        # Rewrite legacy absolute default paths into their portable form once.
-        if str(raw.get("documents_dir") or "") != self._encode_path(documents_path):
+        # Rewrite legacy absolute default paths into their portable form once,
+        # only when the configured path itself actually exists (do not clobber
+        # a temporarily disconnected network/USB custom documents_dir).
+        if (
+            decoded_documents_path == documents_path
+            and documents_path.exists()
+            and str(raw.get("documents_dir") or "") != self._encode_path(documents_path)
+        ):
             try:
                 self.save(settings)
             except OSError:
@@ -150,6 +194,27 @@ class SettingsService:
         payload["watch_folder_ignored_hashes"] = self._normalize_hash_list(
             payload.get("watch_folder_ignored_hashes")
         )
+        raw_out = payload.get("watch_folder_outgoing_prefixes")
+        payload["watch_folder_outgoing_prefixes"] = normalize_rule_list(
+            raw_out if isinstance(raw_out, list) else None,
+            DEFAULT_OUTGOING_PREFIXES,
+        )
+        raw_in = payload.get("watch_folder_incoming_markers")
+        payload["watch_folder_incoming_markers"] = normalize_rule_list(
+            raw_in if isinstance(raw_in, list) else None,
+            DEFAULT_INCOMING_MARKERS,
+        )
+        policy = str(payload.get("watch_folder_ambiguous_policy") or "incoming").strip().lower()
+        payload["watch_folder_ambiguous_policy"] = (
+            policy if policy in VALID_AMBIGUOUS_POLICIES else "incoming"
+        )
+        try:
+            payload["watch_folder_poll_interval_sec"] = max(
+                1, min(60, int(payload.get("watch_folder_poll_interval_sec") or 4))
+            )
+        except (TypeError, ValueError):
+            payload["watch_folder_poll_interval_sec"] = 4
+        payload["watch_folder_paused"] = bool(payload.get("watch_folder_paused", False))
 
         temp_path: Path | None = None
         try:

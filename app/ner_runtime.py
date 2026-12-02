@@ -165,10 +165,10 @@ def release_default_ner_engine() -> bool:
         if engine is None:
             return False
         target = getattr(engine, "primary", engine)
-        unload_fn = getattr(target, "unload", None)
-        if callable(unload_fn):
-            return bool(unload_fn())
-        return False
+    unload_fn = getattr(target, "unload", None)
+    if callable(unload_fn):
+        return bool(unload_fn())
+    return False
 
 
 def reset_default_ner_engine_for_tests() -> None:

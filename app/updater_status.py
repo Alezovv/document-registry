@@ -579,11 +579,20 @@ class UpdaterStatusReporter:
 
     FILE_NAME = "update_status.json"
 
-    def __init__(self, target: Path, version: str, *, show_window: bool = True, rollback: bool = False):
+    def __init__(
+        self,
+        target: Path,
+        version: str,
+        *,
+        show_window: bool = True,
+        rollback: bool = False,
+        runtime_dir: Path | None = None,
+    ):
         self.target = Path(target)
+        self.runtime_dir = Path(runtime_dir) if runtime_dir is not None else self.target
         self.version = str(version or "")
         self.rollback = bool(rollback)
-        self.path = self.target / "data" / self.FILE_NAME
+        self.path = self.runtime_dir / "data" / self.FILE_NAME
         self.session_id = f"{int(time.time() * 1000)}-{os.getpid()}"
         self.window = UpdaterDisplay(self.version)
         self.show_window = bool(show_window and os.name == "nt" and getattr(sys, "frozen", False))

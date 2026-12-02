@@ -126,7 +126,8 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
         self.backup_controller.busy_changed.connect(self._backup_busy_changed)
         self.legacy_import_controller = LegacyImportController(self.legacy_import_service, parent=self, on_success=self._after_legacy_import)
         self.watch_folder_controller = WatchFolderController(
-            self.settings_service, self.database, cache_dir=self.paths.data / "parser_cache", parent=self
+            self.settings_service, self.database, cache_dir=self.paths.data / "parser_cache",
+            parent=self, pipeline_mode=True, documents_dir_getter=lambda: self.documents_dir,
         )
         self.watch_folder_controller.bind_window(self, self.import_controller, self.request_controller)
         self._bind_ocr_idle_signals()
@@ -247,7 +248,7 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
                 auto_backup_path=self.auto_backup_path,
                 update_source_dir=self.settings.update_source_dir,
                 watch_folder_path=self.settings.watch_folder_path,
-                watch_ignored_count=len(self.settings.watch_folder_ignored_hashes),
+                watch_ignored_count=len(self.watch_folder_controller.state_store.ignored_hashes if self.watch_folder_controller.pipeline_mode else self.settings.watch_folder_ignored_hashes),
                 parent=self,
             )
             widget.save_requested.connect(self.save_settings)
@@ -289,7 +290,7 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
                 self.settings.performance_mode,
                 self.settings.update_source_dir,
                 watch_folder_path=self.settings.watch_folder_path,
-                watch_ignored_count=len(self.settings.watch_folder_ignored_hashes),
+                watch_ignored_count=len(self.watch_folder_controller.state_store.ignored_hashes if self.watch_folder_controller.pipeline_mode else self.settings.watch_folder_ignored_hashes),
             )
 
     def _edit_selected_request(self):
@@ -396,9 +397,17 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
                 update_source_dir=str(update_source_dir or "").strip(),
                 watch_folder_path=watch_folder_path,
                 watch_folder_ignored_hashes=list(latest.watch_folder_ignored_hashes),
+                watch_folder_outgoing_prefixes=list(latest.watch_folder_outgoing_prefixes),
+                watch_folder_incoming_markers=list(latest.watch_folder_incoming_markers),
+                watch_folder_ambiguous_policy=latest.watch_folder_ambiguous_policy,
+                watch_folder_poll_interval_sec=latest.watch_folder_poll_interval_sec,
+                watch_folder_paused=latest.watch_folder_paused,
             )
             self.settings_service.save(settings)
             self.settings = settings
+            self.documents_dir = documents_dir
+            self.confirm_delete_enabled = settings.confirm_delete
+            self.request_service.set_documents_dir(documents_dir)
             self.watch_folder_controller.refresh_now()
             performance_result = apply_performance_mode(
                 settings.performance_mode,
@@ -411,9 +420,6 @@ class MainWindow(UpdateWindowMixin, WindowLifecycleMixin, QMainWindow):
             if self.settings_page is not None:
                 self.settings_page.performance_summary = active_profile.summary
                 self.settings_page.refresh_performance_info()
-            self.documents_dir = documents_dir
-            self.confirm_delete_enabled = settings.confirm_delete
-            self.request_service.set_documents_dir(documents_dir)
 
             if self.settings_page is not None:
                 self.settings_page.set_values(

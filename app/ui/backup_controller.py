@@ -224,7 +224,17 @@ class BackupController(QObject):
     def _success(self, operation: str, result):
         if self.parent_widget is not None and getattr(self.parent_widget, "_is_closing", False):
             return
-        if operation == "create":
+        verified = bool(getattr(result, "verified", True))
+        missing_docs = int(getattr(result, "missing_document_count", 0) or 0)
+        error_reason = str(getattr(result, "error", "") or "").strip()
+        if operation in {"create", "auto"} and (not verified or missing_docs > 0):
+            detail = error_reason or f"В архиве отсутствуют PDF-файлы для {missing_docs} активных записей."
+            self.toast_requested.emit(
+                "Резервная копия создана с предупреждением",
+                f"{Path(result.path).name}: {detail}",
+                "warning",
+            )
+        elif operation == "create":
             self.toast_requested.emit(
                 "Резервная копия создана",
                 f"Сохранено и проверено: {Path(result.path).name}",

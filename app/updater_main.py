@@ -456,33 +456,58 @@ def _check_disk_space(target: Path, required_mb: int = 500) -> None:
         pass
 
 
-def _remove_path(path: Path, retries: int = 4, delay: float = 0.3) -> None:
+def _resolve_runtime_dir(target: Path, runtime_dir: Path | None = None) -> Path:
+    if runtime_dir is not None:
+        return Path(runtime_dir).resolve(strict=False)
+    env_home = str(os.environ.get("DOCUMENT_REGISTRY_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser().resolve(strict=False)
+    return Path(target).resolve(strict=False)
+
+
+def _remove_path(
+    path: Path,
+    retries: int = 4,
+    delay: float = 0.3,
+    *,
+    raise_on_error: bool = False,
+) -> None:
     p_ext = _to_extended_path(path)
     if not os.path.exists(p_ext):
         return
 
+    last_error: Exception | None = None
+
     def _on_rm_error(func, p, excinfo):
+        nonlocal last_error
         _make_writable(p)
         try:
             func(p)
-        except Exception:
-            pass
+        except Exception as err:
+            last_error = err
 
     for attempt in range(max(1, retries)):
         if os.path.isdir(p_ext):
             try:
                 shutil.rmtree(p_ext, onerror=_on_rm_error)
-            except Exception:
-                shutil.rmtree(p_ext, ignore_errors=True)
+            except Exception as err:
+                last_error = err
         else:
             _make_writable(p_ext)
             try:
                 os.unlink(p_ext)
-            except OSError:
-                pass
+            except OSError as err:
+                last_error = err
         if not os.path.exists(p_ext):
             return
         time.sleep(delay)
+
+    if os.path.exists(p_ext):
+        logger.warning("Не удалось удалить %s%s", path, f": {last_error}" if last_error else "")
+        if raise_on_error:
+            if isinstance(last_error, OSError):
+                raise last_error
+            raise OSError(f"Не удалось удалить {path}")
 
 
 def _move_if_exists(source: Path, destination: Path, retries: int = 6, delay: float = 0.5) -> None:
@@ -557,6 +582,11 @@ def _rollback_program(target: Path, rollback: Path) -> None:
         return
 
     _terminate_lingering_instances(target)
+    if has_manifest or existed:
+        try:
+            _write_rollback_manifest(target, rollback, state="rolling_back", existed=existed)
+        except OSError:
+            logger.debug("Не удалось обновить состояние отката rolling_back", exc_info=True)
 
     artifacts = (
         (INTERNAL_DIR, target / INTERNAL_DIR, saved_prog / INTERNAL_DIR, True),
@@ -600,8 +630,9 @@ def _rollback_program(target: Path, rollback: Path) -> None:
         )
 
 
-def _recover_interrupted_rollback(target: Path) -> bool:
+def _recover_interrupted_rollback(target: Path, *, runtime_dir: Path | None = None) -> bool:
     """If a previous install was interrupted mid-swap (e.g. power cut), restore program and DB files."""
+    runtime = _resolve_runtime_dir(target, runtime_dir)
     rollback = target / ".update_rollback"
     saved_prog = rollback / "program"
     saved_prog_ext = _to_extended_path(saved_prog)
@@ -643,12 +674,20 @@ def _recover_interrupted_rollback(target: Path) -> bool:
         )
         missing_backups = [
             key
-            for key, _target_item, saved_item, is_dir in artifacts
+            for key, target_item, saved_item, is_dir in artifacts
             if existed.get(key) is True
             and not (
                 os.path.isdir(_to_extended_path(saved_item))
                 if is_dir
                 else os.path.isfile(_to_extended_path(saved_item))
+            )
+            and not (
+                manifest_state == "rolling_back"
+                and (
+                    os.path.isdir(_to_extended_path(target_item))
+                    if is_dir
+                    else os.path.isfile(_to_extended_path(target_item))
+                )
             )
         ]
         if missing_backups:
@@ -661,6 +700,12 @@ def _recover_interrupted_rollback(target: Path) -> bool:
                 "Не удалось полностью восстановить предыдущую версию после прерванного обновления. "
                 "Резервная копия сохранена в .update_rollback."
             )
+
+        if has_manifest:
+            try:
+                _write_rollback_manifest(target, rollback, state="rolling_back", existed=existed)
+            except OSError:
+                logger.debug("Не удалось записать rolling_back в rollback_manifest", exc_info=True)
 
         for key, target_item, saved_item, is_dir in artifacts:
             saved_ext = _to_extended_path(saved_item)
@@ -706,7 +751,7 @@ def _recover_interrupted_rollback(target: Path) -> bool:
 
     saved_db = rollback / "database" / "requests.db"
     has_saved_db = os.path.isfile(_to_extended_path(saved_db))
-    target_db = target / DATABASE_RELATIVE
+    target_db = runtime / DATABASE_RELATIVE
     should_restore_db = has_saved_db and (
         full_program_rollback or not os.path.isfile(_to_extended_path(target_db))
     )
@@ -994,17 +1039,19 @@ def create_pre_update_backup(
     target_version: str,
     target_schema: int | None = None,
     is_rollback: bool = False,
+    runtime_dir: Path | None = None,
 ) -> tuple[Path, Path | None, int]:
     """Create a permanent pre-update/pre-rollback snapshot of the old DB and PDFs.
 
     The snapshot is completed before any program or database file is replaced.
     A .creating directory is never accepted as a valid backup.
     """
-    database = target / DATABASE_RELATIVE
-    documents = _decode_documents_dir(target)
+    runtime = _resolve_runtime_dir(target, runtime_dir)
+    database = runtime / DATABASE_RELATIVE
+    documents = _decode_documents_dir(runtime)
     old_schema = _database_schema(database)
 
-    backup_root = target / "backups" / "updates"
+    backup_root = runtime / "backups" / "updates"
     backup_root.mkdir(parents=True, exist_ok=True)
     source_docs_count, source_docs_bytes = _count_files_and_bytes(documents)
     try:
@@ -1269,14 +1316,21 @@ def _activate_program(payload: Path, target: Path, rollback: Path) -> None:
     _move_if_exists(payload / MAIN_EXE, target / MAIN_EXE)
 
 
-def _activate_database(candidate: Path | None, target: Path, rollback: Path) -> bool:
+def _activate_database(
+    candidate: Path | None,
+    target: Path,
+    rollback: Path,
+    *,
+    runtime_dir: Path | None = None,
+) -> bool:
     if candidate is None:
         return False
-    database = target / DATABASE_RELATIVE
+    runtime = _resolve_runtime_dir(target, runtime_dir)
+    database = runtime / DATABASE_RELATIVE
     database.parent.mkdir(parents=True, exist_ok=True)
     _checkpoint_database(database)
     for suffix in ("-wal", "-shm"):
-        _remove_path(Path(str(database) + suffix))
+        _remove_path(Path(str(database) + suffix), raise_on_error=True)
 
     saved_database = rollback / "database" / "requests.db"
     moved_old_database = False
@@ -1293,11 +1347,9 @@ def _activate_database(candidate: Path | None, target: Path, rollback: Path) -> 
             try:
                 # If a failed cross-volume move left a partial destination, remove
                 # that incomplete file before returning the saved live DB.
-                if database.exists():
-                    _remove_path(database)
-                if database.exists():
-                    raise OSError("Не удалось удалить частичный файл новой БД")
-                shutil.move(_to_extended_path(saved_database), _to_extended_path(database))
+                for suffix in ("", "-wal", "-shm"):
+                    _remove_path(Path(str(database) + suffix), raise_on_error=True)
+                _move_if_exists(saved_database, database)
             except Exception as rollback_error:
                 raise InstallError(
                     "Не удалось установить новую БД и вернуть прежнюю рабочую БД. "
@@ -1307,30 +1359,45 @@ def _activate_database(candidate: Path | None, target: Path, rollback: Path) -> 
     return True
 
 
-def _rollback_database(target: Path, rollback: Path, database_was_swapped: bool) -> None:
+def _rollback_database(
+    target: Path,
+    rollback: Path,
+    database_was_swapped: bool,
+    *,
+    runtime_dir: Path | None = None,
+) -> None:
     if not database_was_swapped:
         return
     logger.warning("Выполняется откат рабочей БД")
-    database = target / DATABASE_RELATIVE
+    runtime = _resolve_runtime_dir(target, runtime_dir)
+    database = runtime / DATABASE_RELATIVE
     for suffix in ("", "-wal", "-shm"):
-        _remove_path(Path(str(database) + suffix))
+        _remove_path(Path(str(database) + suffix), retries=6, delay=0.4, raise_on_error=True)
     saved = rollback / "database" / "requests.db"
     if os.path.isfile(_to_extended_path(saved)):
         database.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(_to_extended_path(saved), _to_extended_path(database))
+        _move_if_exists(saved, database)
+    for suffix in ("-wal", "-shm"):
+        _remove_path(Path(str(database) + suffix), raise_on_error=True)
 
 
-def _run_installed_checks(target: Path, target_schema: int) -> None:
+def _run_installed_checks(
+    target: Path,
+    target_schema: int,
+    *,
+    runtime_dir: Path | None = None,
+) -> None:
+    runtime = _resolve_runtime_dir(target, runtime_dir)
     executable = target / MAIN_EXE
     _run_executable(
         [str(executable), "--self-check"],
         cwd=target,
-        target=target,
+        target=runtime,
         label="Self-check установленной версии не пройден",
     )
-    database = target / DATABASE_RELATIVE
+    database = runtime / DATABASE_RELATIVE
     if database.is_file():
-        report = target / ".update_database_check.json"
+        report = runtime / ".update_database_check.json"
         try:
             _run_executable(
                 [
@@ -1343,7 +1410,7 @@ def _run_installed_checks(target: Path, target_schema: int) -> None:
                     str(report),
                 ],
                 cwd=target,
-                target=target,
+                target=runtime,
                 label="Проверка рабочей БД новой версией не пройдена",
             )
         finally:
@@ -1360,6 +1427,38 @@ def _restart_application(target: Path) -> None:
         logger.exception("Не удалось автоматически запустить DocumentRegistry")
 
 
+def _acquire_named_lock(lock_path: Path) -> Path | None:
+    lock_ext = _to_extended_path(lock_path)
+    os.makedirs(os.path.dirname(lock_ext), exist_ok=True)
+    payload = json.dumps({"pid": os.getpid(), "started_at": time.time()}).encode("utf-8")
+
+    for attempt in range(2):
+        try:
+            fd = os.open(lock_ext, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if attempt == 0 and _is_repair_lock_stale(lock_path):
+                try:
+                    os.unlink(lock_ext)
+                except OSError:
+                    return None
+                continue
+            return None
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        return lock_path
+    return None
+
+
+def _acquire_install_lock(runtime: Path) -> Path:
+    lock_path = runtime / "data" / "updates" / ".install.lock"
+    acquired = _acquire_named_lock(lock_path)
+    if acquired is None:
+        raise InstallError("Обновление уже выполняется в другом процессе.")
+    return acquired
+
+
 def _install_update_impl(
     package: Path,
     target: Path,
@@ -1370,8 +1469,10 @@ def _install_update_impl(
     status: UpdaterStatusReporter | None = None,
     *,
     rollback: bool = False,
+    runtime_dir: Path | None = None,
 ) -> None:
     target = target.resolve(strict=False)
+    runtime = _resolve_runtime_dir(target, runtime_dir)
     package = package.resolve(strict=False)
     current_version = _target_version(target)
     is_rollback = bool(rollback) or _is_rollback_transition(current_version, version)
@@ -1388,146 +1489,154 @@ def _install_update_impl(
 
     wait_for_process_exit(parent_pid)
     _terminate_lingering_instances(target)
-    _check_disk_space(target)
-    _recover_interrupted_rollback(target)
-    if status:
-        status.stage("verify_package", "Проверяем пакет обновления...", 12)
-
-    staging = target / ".update_staging"
-    rollback_dir = target / ".update_rollback"
-    _remove_path(staging)
-    _remove_path(rollback_dir)
-    os.makedirs(_to_extended_path(staging), exist_ok=True)
-    os.makedirs(_to_extended_path(rollback_dir), exist_ok=True)
-
-    program_swapped = False
-    database_swapped = False
-    backup_dir: Path | None = None
-
+    install_lock = _acquire_install_lock(runtime)
     try:
-        if not package.is_file():
-            raise InstallError("Локальный пакет обновления не найден.")
-        if sha256_file(package).lower() != expected_sha256.lower():
-            raise InstallError("SHA-256 локального пакета не совпадает с manifest.json.")
-
+        _check_disk_space(target)
+        _recover_interrupted_rollback(target, runtime_dir=runtime)
         if status:
-            status.stage("extract", "Распаковываем новую версию...", 22)
-        safe_extract(package, staging)
-        payload = validate_staged_package(staging, version)
-        manifest = read_staged_manifest(staging, version)
-        target_schema = int(manifest.get("database_schema", 0) or 0)
-        if expected_database_schema is not None and int(expected_database_schema) != target_schema:
-            raise InstallError("Версия схемы БД во внешнем и внутреннем manifest не совпадает.")
+            status.stage("verify_package", "Проверяем пакет обновления...", 12)
 
-        # The new executable is verified while the old installation is still intact.
-        if status:
-            status.stage("precheck", "Проверяем новую версию перед установкой...", 34)
-        _run_staged_self_check(payload, target)
-
-        if status:
-            status.stage("backup", "Создаём резервную копию БД и документов...", 45)
-        pre_backup_old_schema = _database_schema(target / DATABASE_RELATIVE)
-        backup_dir, backup_db, old_schema = create_pre_update_backup(
-            target,
-            current_version=current_version,
-            target_version=version,
-            target_schema=target_schema,
-            is_rollback=is_rollback or pre_backup_old_schema > target_schema,
-        )
-        logger.info(
-            "Резервная копия данных создана: %s (schema %s)",
-            backup_dir,
-            old_schema,
-        )
-
-        # Migration happens only on the backup-derived candidate DB and is run by
-        # the target executable (after downgrading if rolling back to an older schema).
-        if status:
-            status.stage("migrate", "Подготавливаем и проверяем схему БД...", 58)
-        migrated_database = _prepare_migrated_database(
-            payload,
-            target,
-            backup_db,
-            target_schema,
-            staging,
-        )
-
-        # Commit phase. From here every changed working file has a temporary
-        # rollback copy until all final checks pass. Mark program_swapped
-        # before moving any target files so a mid-swap failure never skips
-        # rollback or deletes .update_rollback/.
-        if status:
-            status.stage("activate", "Устанавливаем выбранную версию программы...", 72)
-        program_swapped = True
-        _activate_program(payload, target, rollback_dir)
-
-        database_swapped = _activate_database(migrated_database, target, rollback_dir)
-        if status:
-            status.stage("final_check", "Проверяем установленную программу и БД...", 88)
-        _run_installed_checks(target, target_schema)
-        _commit_rollback_manifest(target, rollback_dir)
-
-        _remove_path(rollback_dir)
-        logger.info(
-            "Версия %s успешно установлена. Backup сохранён: %s",
-            version,
-            backup_dir,
-        )
-    except Exception:
-        if status:
-            status.stage("rollback", "Ошибка установки. Возвращаем предыдущую версию...", 96)
-        database_rollback_ok = not database_swapped
-        if database_swapped:
-            try:
-                _rollback_database(target, rollback_dir, database_swapped)
-                database_rollback_ok = not os.path.exists(
-                    _to_extended_path(rollback_dir / "database" / "requests.db")
-                )
-            except Exception:
-                database_rollback_ok = False
-                logger.exception("Ошибка отката БД")
-
-        program_rollback_ok = not program_swapped
-        if program_swapped:
-            try:
-                _rollback_program(target, rollback_dir)
-                program_rollback_ok = True
-            except Exception:
-                program_rollback_ok = False
-                logger.exception("Ошибка отката файлов программы")
-
-        saved_database = rollback_dir / "database" / "requests.db"
-        saved_db_left = os.path.isfile(_to_extended_path(saved_database))
-        if database_rollback_ok and program_rollback_ok and not saved_db_left:
-            _remove_path(rollback_dir)
-            _restart_application(target)
-            raise
-
-        logger.critical(
-            "Откат после сбоя обновления выполнен не полностью "
-            "(database_rollback_ok=%s, program_rollback_ok=%s, saved_db_left=%s). "
-            "Резервная копия сохранена в %s.",
-            database_rollback_ok,
-            program_rollback_ok,
-            saved_db_left,
-            rollback_dir,
-        )
-        raise InstallError(
-            "Не удалось автоматически восстановить предыдущую версию программы после сбоя обновления. "
-            f"Запустите {REPAIR_CMD_FILE} в папке с программой для восстановления."
-        )
-    finally:
+        staging = target / ".update_staging"
+        rollback_dir = target / ".update_rollback"
         _remove_path(staging)
+        _remove_path(rollback_dir)
+        os.makedirs(_to_extended_path(staging), exist_ok=True)
+        os.makedirs(_to_extended_path(rollback_dir), exist_ok=True)
 
-    try:
-        _remove_path(package)
-    except OSError:
-        logger.debug("Не удалось удалить локальный пакет обновления", exc_info=True)
+        program_swapped = False
+        database_swapped = False
+        backup_dir: Path | None = None
+
+        try:
+            if not package.is_file():
+                raise InstallError("Локальный пакет обновления не найден.")
+            if sha256_file(package).lower() != expected_sha256.lower():
+                raise InstallError("SHA-256 локального пакета не совпадает с manifest.json.")
+
+            if status:
+                status.stage("extract", "Распаковываем новую версию...", 22)
+            safe_extract(package, staging)
+            payload = validate_staged_package(staging, version)
+            manifest = read_staged_manifest(staging, version)
+            target_schema = int(manifest.get("database_schema", 0) or 0)
+            if expected_database_schema is not None and int(expected_database_schema) != target_schema:
+                raise InstallError("Версия схемы БД во внешнем и внутреннем manifest не совпадает.")
+
+            # The new executable is verified while the old installation is still intact.
+            if status:
+                status.stage("precheck", "Проверяем новую версию перед установкой...", 34)
+            _run_staged_self_check(payload, runtime)
+
+            if status:
+                status.stage("backup", "Создаём резервную копию БД и документов...", 45)
+            pre_backup_old_schema = _database_schema(runtime / DATABASE_RELATIVE)
+            backup_dir, backup_db, old_schema = create_pre_update_backup(
+                target,
+                current_version=current_version,
+                target_version=version,
+                target_schema=target_schema,
+                is_rollback=is_rollback or pre_backup_old_schema > target_schema,
+                runtime_dir=runtime,
+            )
+            logger.info(
+                "Резервная копия данных создана: %s (schema %s)",
+                backup_dir,
+                old_schema,
+            )
+
+            # Migration happens only on the backup-derived candidate DB and is run by
+            # the target executable (after downgrading if rolling back to an older schema).
+            if status:
+                status.stage("migrate", "Подготавливаем и проверяем схему БД...", 58)
+            migrated_database = _prepare_migrated_database(
+                payload,
+                runtime,
+                backup_db,
+                target_schema,
+                staging,
+            )
+
+            # Commit phase. From here every changed working file has a temporary
+            # rollback copy until all final checks pass. Mark program_swapped
+            # before moving any target files so a mid-swap failure never skips
+            # rollback or deletes .update_rollback/.
+            if status:
+                status.stage("activate", "Устанавливаем выбранную версию программы...", 72)
+            program_swapped = True
+            _activate_program(payload, target, rollback_dir)
+
+            database_swapped = _activate_database(
+                migrated_database, target, rollback_dir, runtime_dir=runtime
+            )
+            if status:
+                status.stage("final_check", "Проверяем установленную программу и БД...", 88)
+            _run_installed_checks(target, target_schema, runtime_dir=runtime)
+            _commit_rollback_manifest(target, rollback_dir)
+
+            _remove_path(rollback_dir)
+            logger.info(
+                "Версия %s успешно установлена. Backup сохранён: %s",
+                version,
+                backup_dir,
+            )
+        except Exception:
+            if status:
+                status.stage("rollback", "Ошибка установки. Возвращаем предыдущую версию...", 96)
+            database_rollback_ok = not database_swapped
+            if database_swapped:
+                try:
+                    _rollback_database(target, rollback_dir, database_swapped, runtime_dir=runtime)
+                    database_rollback_ok = not os.path.exists(
+                        _to_extended_path(rollback_dir / "database" / "requests.db")
+                    )
+                except Exception:
+                    database_rollback_ok = False
+                    logger.exception("Ошибка отката БД")
+
+            program_rollback_ok = not program_swapped
+            if program_swapped:
+                try:
+                    _rollback_program(target, rollback_dir)
+                    program_rollback_ok = True
+                except Exception:
+                    program_rollback_ok = False
+                    logger.exception("Ошибка отката файлов программы")
+
+            saved_database = rollback_dir / "database" / "requests.db"
+            saved_db_left = os.path.isfile(_to_extended_path(saved_database))
+            if database_rollback_ok and program_rollback_ok and not saved_db_left:
+                _remove_path(rollback_dir)
+                _restart_application(target)
+                raise
+
+            logger.critical(
+                "Откат после сбоя обновления выполнен не полностью "
+                "(database_rollback_ok=%s, program_rollback_ok=%s, saved_db_left=%s). "
+                "Резервная копия сохранена в %s.",
+                database_rollback_ok,
+                program_rollback_ok,
+                saved_db_left,
+                rollback_dir,
+            )
+            raise InstallError(
+                "Не удалось автоматически восстановить предыдущую версию программы после сбоя обновления. "
+                f"Запустите {REPAIR_CMD_FILE} в папке с программой для восстановления."
+            )
+        finally:
+            _remove_path(staging)
+
+        try:
+            _remove_path(package)
+        except OSError:
+            logger.debug("Не удалось удалить локальный пакет обновления", exc_info=True)
+    finally:
+        _release_repair_lock(install_lock)
+        _release_repair_lock(runtime / "data" / "updates" / ".repair.lock")
 
     if status:
         status.stage("restart", "Установка завершена. Запускаем DocumentRegistry...", 98)
     try:
-        subprocess.Popen([str(target / MAIN_EXE)], cwd=target)
+        subprocess.Popen([str(target / MAIN_EXE)], cwd=target, env=_subprocess_env(runtime))
     except OSError as error:
         # Installation has already passed the staged and installed self-checks.
         # Do not destroy the successful migrated state only because automatic
@@ -1546,12 +1655,19 @@ def install_update(
     expected_database_schema: int | None = None,
     *,
     rollback: bool = False,
+    runtime_dir: Path | None = None,
 ) -> None:
     resolved_target = target.resolve(strict=False)
-    log_handler = _configure_logging(resolved_target)
+    resolved_runtime = _resolve_runtime_dir(resolved_target, runtime_dir)
+    log_handler = _configure_logging(resolved_runtime)
     current_version = _target_version(resolved_target)
     is_rollback = bool(rollback) or _is_rollback_transition(current_version, version)
-    status = UpdaterStatusReporter(resolved_target, version, rollback=is_rollback)
+    status = UpdaterStatusReporter(
+        resolved_target,
+        version,
+        rollback=is_rollback,
+        runtime_dir=resolved_runtime,
+    )
     try:
         _install_update_impl(
             package,
@@ -1562,6 +1678,7 @@ def install_update(
             expected_database_schema,
             status,
             rollback=is_rollback,
+            runtime_dir=resolved_runtime,
         )
         status.success(
             "Откат версии выполнен. Запускаем программу..."
@@ -1807,11 +1924,23 @@ def _confirm_repair_downgrade(current_version: str, target_version: str) -> bool
     return True
 
 
-def run_repair(target: Path, source_dir: Path | None = None) -> int:
+def run_repair(
+    target: Path,
+    source_dir: Path | None = None,
+    runtime_dir: Path | None = None,
+) -> int:
     resolved_target = target.resolve(strict=False)
+    resolved_runtime = _resolve_runtime_dir(resolved_target, runtime_dir)
+    try:
+        if _recover_interrupted_rollback(resolved_target, runtime_dir=resolved_runtime):
+            show_info("Восстановлена предыдущая работоспособная версия программы. Запускаем...")
+            _restart_application(resolved_target)
+            return 0
+    except InstallError as error:
+        logger.warning("Прерванный откат не удалось завершить автоматически (%s)", error)
     has_data = (
-        os.path.isfile(_to_extended_path(resolved_target / DATABASE_RELATIVE))
-        or os.path.isdir(_to_extended_path(resolved_target / "data" / "documents"))
+        os.path.isfile(_to_extended_path(resolved_runtime / DATABASE_RELATIVE))
+        or os.path.isdir(_to_extended_path(resolved_runtime / "data" / "documents"))
     )
     if _verify_existing_main_exe(resolved_target):
         show_info("Программа DocumentRegistry исправна и готова к работе. Запускаем...")
@@ -1829,7 +1958,7 @@ def run_repair(target: Path, source_dir: Path | None = None) -> int:
     if choice != 6:
         return 0
 
-    lock_path = _acquire_repair_lock(resolved_target)
+    lock_path = _acquire_repair_lock(resolved_runtime)
     if lock_path is None:
         show_info("Восстановление уже выполняется. Дождитесь завершения запущенной операции.")
         return 0
@@ -1837,6 +1966,7 @@ def run_repair(target: Path, source_dir: Path | None = None) -> int:
     current_version = _target_version(resolved_target)
     version_label = current_version if current_version and current_version != "unknown" else "восстановление"
     display: UpdaterDisplay | None = None
+    hand_off_lock = False
     try:
         display = UpdaterDisplay(version_label, allow_cancel=True)
         display.start()
@@ -1919,7 +2049,15 @@ def run_repair(target: Path, source_dir: Path | None = None) -> int:
             command.append("--rollback")
         display.update("Запуск модуля установки...", 98)
         try:
-            subprocess.Popen(command, cwd=bootstrap_updater.parent)
+            proc = subprocess.Popen(command, cwd=bootstrap_updater.parent)
+            child_pid = getattr(proc, "pid", None)
+            if isinstance(child_pid, int) and child_pid > 0:
+                try:
+                    with open(_to_extended_path(lock_path), "w", encoding="utf-8") as lf:
+                        json.dump({"pid": child_pid, "started_at": time.time()}, lf)
+                    hand_off_lock = True
+                except OSError:
+                    pass
         except OSError as error:
             if _is_av_block_error(error):
                 raise InstallError(_AV_BLOCK_MESSAGE) from error
@@ -1931,7 +2069,8 @@ def run_repair(target: Path, source_dir: Path | None = None) -> int:
                 display.close()
             except Exception:
                 pass
-        _release_repair_lock(lock_path)
+        if not hand_off_lock:
+            _release_repair_lock(lock_path)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1942,6 +2081,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--install")
     parser.add_argument("--target")
+    parser.add_argument("--runtime-dir")
     parser.add_argument("--source-dir")
     parser.add_argument("--expected-sha256")
     parser.add_argument("--version")
@@ -1977,7 +2117,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.repair:
         try:
             source_dir = Path(args.source_dir).expanduser() if args.source_dir else None
-            return run_repair(_resolve_repair_target(args.target), source_dir=source_dir)
+            rdir = Path(args.runtime_dir).expanduser() if args.runtime_dir else None
+            return run_repair(_resolve_repair_target(args.target), source_dir=source_dir, runtime_dir=rdir)
         except Exception as error:
             show_error(f"Не удалось восстановить программу: {error}")
             return 1
@@ -2016,6 +2157,7 @@ def main(argv: list[str] | None = None) -> int:
             return 4
 
     try:
+        rdir = Path(args.runtime_dir).expanduser() if args.runtime_dir else None
         install_update(
             Path(args.install),
             Path(args.target),
@@ -2024,6 +2166,7 @@ def main(argv: list[str] | None = None) -> int:
             int(args.pid or 0),
             args.database_schema,
             rollback=bool(args.rollback),
+            runtime_dir=rdir,
         )
         return 0
     except Exception as error:

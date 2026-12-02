@@ -604,9 +604,13 @@ class UpdateController(QObject):
 
         watch_folder = getattr(main_window, "watch_folder_controller", None)
         watch_worker = getattr(watch_folder, "_prefetch_worker", None)
+        watch_ocr_worker = getattr(watch_folder, "_ocr_worker", None)
+        watch_baseline_worker = getattr(watch_folder, "_baseline_worker", None)
         try:
             if (
                 (watch_worker is not None and watch_worker.isRunning())
+                or (watch_ocr_worker is not None and watch_ocr_worker.isRunning())
+                or (watch_baseline_worker is not None and watch_baseline_worker.isRunning())
                 or (
                     watch_folder is not None
                     and hasattr(watch_folder, "is_prefetch_active")

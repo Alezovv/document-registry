@@ -39,6 +39,10 @@ class ImportController(QObject):
     ocr_finished = Signal()
     toast_requested = Signal(str, str, str)
     watch_folder_file_skipped = Signal(str)
+    watch_folder_file_imported = Signal(str, str)
+    watch_folder_draft_ignored = Signal(str, str)
+    watch_folder_draft_skipped_once = Signal(str)
+    watch_folder_pipeline_closed = Signal()
 
     def __init__(
         self,
@@ -116,6 +120,20 @@ class ImportController(QObject):
             except Exception:
                 logger.exception("on_import_started callback failed")
 
+    def stop_workers_only(self) -> None:
+        """Request shutdown of running import workers without destroying dialogs yet."""
+        self._is_closing = True
+        self._cancel_pending_watch_launch()
+        if self.dialog is not None:
+            dlg = self.dialog
+            if hasattr(dlg, "stop_workers_and_wait"):
+                dlg.stop_workers_and_wait(3000)
+            else:
+                dlg._closing = True
+                dlg._cancel_requested = True
+                if hasattr(dlg, "_request_stop_and_close"):
+                    dlg._request_stop_and_close()
+
     def close_active_dialogs(self) -> None:
         self._is_closing = True
         self._cancel_pending_watch_launch()
@@ -126,6 +144,11 @@ class ImportController(QObject):
                 dlg.force_close()
             else:
                 dlg.reject()
+            if self.parent_widget is not None and hasattr(dlg, "setParent"):
+                try:
+                    dlg.setParent(self.parent_widget)
+                except Exception:
+                    pass
         if self.active_dialog is not None:
             dlg = self.active_dialog
             self.active_dialog = None
@@ -228,6 +251,7 @@ class ImportController(QObject):
         ctrl = self._pending_watch_ctrl
         self._pending_watch_ctrl = None
         self._pending_watch_paths = None
+        self._pending_watch_wait_attempts = 0
         if ctrl is not None:
             sig = getattr(ctrl, "prefetch_finished", None)
             if sig is not None:
@@ -243,18 +267,43 @@ class ImportController(QObject):
 
     def _flush_pending_watch_launch(self) -> None:
         paths = self._pending_watch_paths
-        self._cancel_pending_watch_launch()
+        ctrl = self._pending_watch_ctrl or getattr(
+            self.parent_widget, "watch_folder_controller", None
+        ) or getattr(self, "watch_folder_controller", None)
         if not paths or self._is_closing:
+            self._cancel_pending_watch_launch()
             return
         dialog = self.dialog
         if dialog is None:
+            self._cancel_pending_watch_launch()
             return
         if (
             getattr(dialog, "_closing", False)
             or getattr(dialog, "_cancel_requested", False)
             or getattr(dialog, "_stop_requested", False)
         ):
+            self._cancel_pending_watch_launch()
             return
+        if ctrl is not None and hasattr(ctrl, "is_prefetch_active") and ctrl.is_prefetch_active():
+            if hasattr(ctrl, "cancel_prefetch"):
+                ctrl.cancel_prefetch(wait_ms=1000)
+            if ctrl.is_prefetch_active():
+                attempts = int(getattr(self, "_pending_watch_wait_attempts", 0)) + 1
+                if attempts < 20:
+                    self._pending_watch_wait_attempts = attempts
+                    self._pending_watch_timer.start(1000)
+                    return
+                logger.warning("Фоновая подготовка Watch Folder не завершилась вовремя; отложенный запуск отменён")
+                self._cancel_pending_watch_launch()
+                if not dialog.processing and hasattr(dialog, "select_button"):
+                    dialog.select_button.setEnabled(True)
+                self.toast_requested.emit(
+                    "Папка сканера",
+                    "Фоновый OCR ещё не остановлен. Подождите завершения остановки и повторите запуск.",
+                    "info",
+                )
+                return
+        self._cancel_pending_watch_launch()
         if not dialog.processing and hasattr(dialog, "select_button"):
             dialog.select_button.setEnabled(True)
         if dialog.processing:
@@ -324,6 +373,60 @@ class ImportController(QObject):
                 self._flush_pending_watch_launch()
             return
         dialog.start_batch(valid_paths)
+
+    def open_watch_draft(
+        self,
+        pdf_path: str | Path,
+        request,
+        *,
+        sha256: str = "",
+        diagnostics: dict | None = None,
+        ocr_text: str = "",
+        watch_rel_path: str = "",
+        watch_pos: int | None = None,
+        watch_total: int | None = None,
+        has_more_in_queue: bool = False,
+    ) -> bool:
+        """Open RequestDialog for a pre-OCR'd watch folder draft without re-running OCR."""
+        if self._is_closing or (self.parent_widget is not None and getattr(self.parent_widget, "_is_closing", False)):
+            return False
+        if self.review_dialog is not None:
+            try:
+                self.review_dialog.show()
+                self.review_dialog.raise_()
+                self.review_dialog.activateWindow()
+            except Exception:
+                pass
+            self.toast_requested.emit(
+                "Проверка уже открыта",
+                "Сначала завершите проверку текущего документа.",
+                "info",
+            )
+            return False
+
+        target = Path(pdf_path)
+        if not target.exists() or not target.is_file():
+            self.toast_requested.emit(
+                "Файл недоступен",
+                f"Файл больше не найден: {target.name}",
+                "warning",
+            )
+            return False
+
+        if diagnostics:
+            request._parser_diagnostics = dict(diagnostics)
+        if ocr_text:
+            request._ocr_text = str(ocr_text)
+        if sha256:
+            request._expected_source_sha256 = str(sha256).strip().lower()
+        request._watch_draft_origin = True
+        request._watch_rel_path = str(watch_rel_path or target.name)
+        request._watch_file_name = target.name
+        request._watch_pos = int(watch_pos) if watch_pos is not None else 1
+        request._watch_total = int(watch_total) if watch_total is not None else 1
+        request._watch_has_more = bool(has_more_in_queue)
+        self._review_and_save(request, str(target))
+        return self.review_dialog is not None
 
     def _on_dialog_finished(self, _result):
         self._cancel_pending_watch_launch()
@@ -583,6 +686,12 @@ class ImportController(QObject):
         diagnostics = getattr(request, "_parser_diagnostics", {}) or {}
         ocr_text = str(getattr(request, "_ocr_text", "") or "")
         allow_duplicate = bool(getattr(request, "_allow_duplicate", False))
+        watch_queue_mode = bool(getattr(request, "_watch_draft_origin", False))
+        watch_rel_path = str(getattr(request, "_watch_rel_path", "") or "")
+        watch_file_name = str(getattr(request, "_watch_file_name", "") or Path(pdf_path).name)
+        watch_pos = getattr(request, "_watch_pos", None)
+        watch_total = getattr(request, "_watch_total", None)
+        watch_has_more = bool(getattr(request, "_watch_has_more", False))
         expected_source_sha256 = str(
             getattr(request, "_expected_source_sha256", "")
             or (getattr(self.dialog, "_current_sha256", "") if self.dialog is not None else "")
@@ -621,6 +730,11 @@ class ImportController(QObject):
                     if action in {"open", "skip"}:
                         if self.dialog is not None:
                             self.dialog.complete_review("skipped")
+                        if watch_queue_mode:
+                            if action == "skip":
+                                self.watch_folder_draft_skipped_once.emit(watch_rel_path)
+                            else:
+                                self.watch_folder_pipeline_closed.emit()
                         return
                     allow_duplicate = action == "force"
 
@@ -647,6 +761,9 @@ class ImportController(QObject):
                     batch_total = total_files
                     has_more_in_queue = (cur_index + 1) < total_files
 
+            if watch_queue_mode:
+                has_more_in_queue = watch_has_more
+
             # This window is deliberately parentless and non-modal. On Windows
             # an owned/modal dialog can minimize or disable its owner. A true
             # top-level review window lets the operator use Registry/Search and
@@ -661,6 +778,11 @@ class ImportController(QObject):
                 batch_index=batch_index,
                 batch_total=batch_total,
                 has_more_in_queue=has_more_in_queue,
+                watch_queue_mode=watch_queue_mode,
+                watch_file_name=watch_file_name,
+                watch_pos=watch_pos,
+                watch_total=watch_total,
+                watch_source_path=pdf_path,
             )
             review.setWindowModality(Qt.WindowModality.NonModal)
             review.setModal(False)
@@ -678,6 +800,8 @@ class ImportController(QObject):
                 "allow_duplicate": allow_duplicate,
                 "presented_request": presented_request,
                 "manual_review_started": manual_review_started,
+                "watch_draft_origin": watch_queue_mode,
+                "watch_rel_path": watch_rel_path,
             }
             review.finished.connect(self._on_review_finished)
             review.show()
@@ -733,6 +857,8 @@ class ImportController(QObject):
 
         try:
             if review is not None and result == RequestDialog.SWITCH_REQUEST_RESULT:
+                if context.get("watch_draft_origin", False):
+                    self.watch_folder_pipeline_closed.emit()
                 if getattr(review, "switch_save_current", False):
                     saved = self._save_reviewed_request(review, context)
                     result_code = "saved" if saved else "skipped"
@@ -743,10 +869,24 @@ class ImportController(QObject):
                         self._open_existing_request(orig)
                 return
 
+            if review is not None and context.get("watch_draft_origin", False):
+                sha = str(context.get("expected_source_sha256") or "")
+                rel = str(context.get("watch_rel_path") or "")
+                if result == RequestDialog.WATCH_IGNORE_RESULT:
+                    self.watch_folder_draft_ignored.emit(sha, rel)
+                    return
+                if result == RequestDialog.WATCH_SKIP_RESULT:
+                    self.watch_folder_draft_skipped_once.emit(rel)
+                    return
+                if result != QDialog.DialogCode.Accepted:
+                    self.watch_folder_pipeline_closed.emit()
+                    return
+
             if review is None or result != QDialog.DialogCode.Accepted:
                 if (
                     result == QDialog.DialogCode.Rejected
                     and not context.get("duplicate_handled", False)
+                    and not context.get("watch_draft_origin", False)
                 ):
                     self._emit_watch_folder_skip_if_needed(context.get("pdf_path"))
                 return
@@ -801,13 +941,15 @@ class ImportController(QObject):
         presented_request = context.get("presented_request")
 
         request._allow_duplicate = allow_duplicate
+        source_removed = bool(pdf_path) and not bool(request.source_document)
         source_changed = bool(request.source_document) and (
             self.document_service.normalize_path(request.source_document)
             != self.document_service.normalize_path(pdf_path)
         )
-        if source_changed:
+        if source_changed or source_removed:
             request._ocr_text = ""
             request._parser_diagnostics = {}
+            request._expected_source_sha256 = ""
         else:
             request._parser_diagnostics = diagnostics
             if ocr_text:
@@ -846,5 +988,11 @@ class ImportController(QObject):
         self.toast_requested.emit(
             "Запрос создан", "Документ успешно добавлен в реестр.", "success"
         )
+        if not source_changed and not source_removed:
+            resolved_sha = str(
+                expected_source_sha256 or getattr(request, "_expected_source_sha256", "") or ""
+            ).strip().lower()
+            if resolved_sha or pdf_path:
+                self.watch_folder_file_imported.emit(resolved_sha, str(pdf_path))
         logger.info("Импортирован документ %s", request.source_document)
         return True

@@ -194,18 +194,22 @@ class OCRWorker(QThread):
         profile = resource_profile_from_environment()
         task_started = False
         try:
-            if profile.economy_memory_policy:
-                self.progress.emit(1, "Ожидание свободного тяжёлого слота...")
-                task_started = COORDINATOR.wait_start("ocr", timeout=30.0, poll=0.2, should_cancel=self.isInterruptionRequested)
-                if not task_started:
-                    if self.isInterruptionRequested():
-                        self._completed = True
-                        return
-                    self._emit_error(
-                        "Экономный режим: другая тяжёлая операция выполняется слишком долго. "
-                        "Повторите импорт после её завершения."
-                    )
+            self.progress.emit(1, "Ожидание свободного тяжёлого слота...")
+            COORDINATOR.request_preempt("ocr_watch_folder")
+            task_started = COORDINATOR.wait_start("ocr", timeout=30.0, poll=0.2, should_cancel=self.isInterruptionRequested)
+            if not task_started:
+                if self.isInterruptionRequested():
+                    self._completed = True
                     return
+                err_msg = (
+                    "Экономный режим: другая тяжёлая операция выполняется слишком долго. "
+                    "Повторите импорт после её завершения."
+                    if profile.economy_memory_policy
+                    else "Другая OCR-операция выполняется слишком долго. Повторите импорт после её завершения."
+                )
+                self._emit_error(err_msg)
+                return
+            if profile.economy_memory_policy:
                 self.progress.emit(2, "Проверка запаса памяти...")
                 decision = prepare_ocr_memory_budget()
                 if not decision.allow_heavy_task:
@@ -240,7 +244,7 @@ class OCRWorker(QThread):
                     cache_key, cached_ocr = cache.load_ocr(
                         self.pdf_path, cache_key=lookup_sha256
                     )
-                except OSError:
+                except (OSError, ValueError):
                     cache_key, cached_ocr = lookup_sha256 or "", None
                 if cached_ocr is not None:
                     self.progress.emit(55, "OCR взят из локального кэша.")
@@ -305,7 +309,7 @@ class OCRWorker(QThread):
                     )
                     ocr_data = dict(ocr_data)
                     ocr_data["_cache_key"] = cache_key
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
             self.progress.emit(55, "OCR завершён.")
@@ -372,7 +376,7 @@ class ParserWorker(QThread):
                         cache_key=cache_key or None,
                         file_name=effective_file_name,
                     )
-                except OSError:
+                except (OSError, ValueError):
                     cached = None
                 if cached is not None:
                     request, diagnostics = cached
@@ -386,7 +390,7 @@ class ParserWorker(QThread):
 
             self.progress.emit(60, "Извлечение данных из OCR...")
             parser = DocumentParser(correction_memory=correction_memory)
-            request = parser.parse(self.ocr_data, file_name=self.file_name)
+            request = parser.parse(self.ocr_data, file_name=effective_file_name)
             if self.isInterruptionRequested():
                 return
             self.progress.emit(88, "Проверка результата...")
@@ -407,7 +411,7 @@ class ParserWorker(QThread):
                         cache_key=cache_key,
                         file_name=effective_file_name,
                     )
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
             if self.isInterruptionRequested():
